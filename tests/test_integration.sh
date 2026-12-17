@@ -8,18 +8,20 @@ trap 'rm -rf -- "$TMP"' EXIT
 MOCK_BIN="$TMP/bin"
 PI="$TMP/pi"
 REMOTE_BASE="$PI/mnt"
-mkdir -p "$MOCK_BIN" "$REMOTE_BASE/disk-a" "$REMOTE_BASE/disk-b" "$REMOTE_BASE/disk-no-uuid" "$REMOTE_BASE/not-a-mount" "$REMOTE_BASE/disk-link-target"
+mkdir -p "$MOCK_BIN" "$REMOTE_BASE/disk-a" "$REMOTE_BASE/disk-b" "$REMOTE_BASE/disk-no-uuid" "$REMOTE_BASE/not-a-mount" "$REMOTE_BASE/disk-link-target" "$REMOTE_BASE/root-bind"
 
 # Simulate mount identity without mounting filesystems in the test container.
-for disk in disk-a disk-b disk-no-uuid; do
+for disk in disk-a disk-b disk-no-uuid root-bind; do
     touch "$REMOTE_BASE/$disk/.mounted"
 done
 printf '%s\n' 'UUID-A-1111' > "$REMOTE_BASE/disk-a/.uuid"
+printf '%s\n' 'ROOT-UUID-000' > "$REMOTE_BASE/root-bind/.uuid"
 printf '%s\n' 'UUID-B-2222' > "$REMOTE_BASE/disk-b/.uuid"
 printf '%s\n' '-' > "$REMOTE_BASE/disk-no-uuid/.uuid"
 printf '%s\n' '100000000000 60000000000 40000000000' > "$REMOTE_BASE/disk-a/.capacity"
 printf '%s\n' '200000000000 40000000000 160000000000' > "$REMOTE_BASE/disk-b/.capacity"
 printf '%s\n' '999999999999 1 999999999998' > "$REMOTE_BASE/disk-no-uuid/.capacity"
+printf '%s\n' '999999999999 1 999999999998' > "$REMOTE_BASE/root-bind/.capacity"
 ln -s "$REMOTE_BASE/disk-a" "$REMOTE_BASE/disk-link"
 
 cat > "$MOCK_BIN/ssh" <<'MOCK'
@@ -53,6 +55,7 @@ cat > "$MOCK_BIN/findmnt" <<'MOCK'
 #!/usr/bin/env bash
 path="${@: -1}"
 while [[ "$path" != / && ! -f "$path/.uuid" ]]; do path=$(dirname -- "$path"); done
+if [[ "$path" == / ]]; then printf 'ROOT-UUID-000\n'; exit 0; fi
 [[ -f "$path/.mounted" && -f "$path/.uuid" ]] || exit 1
 cat "$path/.uuid"
 MOCK
@@ -104,6 +107,11 @@ src="${positional[0]}"
 dst="${positional[1]}"
 remote_path="${dst#*:}"
 mkdir -p -- "$remote_path"
+# Model rsync --delete while retaining partial files whose source paths still exist.
+while IFS= read -r -d '' target; do
+    rel="${target#"$remote_path"/}"
+    if [[ ! -e "$src/$rel" && ! -L "$src/$rel" ]]; then rm -rf -- "$target"; fi
+done < <(find "$remote_path" -depth -mindepth 1 -print0)
 cp -a -- "$src/." "$remote_path/"
 MOCK
 
@@ -154,6 +162,42 @@ newline_local=$(find "$SOURCE/.dl" -path '*/nested folder/*' -type f -print0 | w
 cmp "$newline_local" "$REMOTE_BASE/disk-b/downloads/nested folder/$newline_name"
 [[ ! -e "$REMOTE_BASE/disk-a/.dl-import/staging/$(basename "$space_job")" ]]
 
+# A bind mount of the Pi root filesystem must never be treated as a data disk.
+SOURCE_ROOT="$TMP/source-root-bind"
+mkdir -p "$SOURCE_ROOT"
+printf 'must not land on root fs\n' > "$SOURCE_ROOT/root-guard.txt"
+touch -d '2 minutes ago' -- "$SOURCE_ROOT/root-guard.txt"
+run_import "$SOURCE_ROOT"
+root_state=$(find "$SOURCE_ROOT/.dl/.state" -name 'job.*.state' -print -quit)
+[[ -n "$root_state" ]]
+! grep -q '^target=uuid:ROOT-UUID-000$' "$root_state"
+
+# Nested symlinks are rejected before the original directory is moved into .dl.
+SOURCE_LINK="$TMP/source-link"
+mkdir -p "$SOURCE_LINK/unsafe-tree"
+printf 'keep source\n' > "$SOURCE_LINK/unsafe-tree/inside.txt"
+ln -s "$TMP" "$SOURCE_LINK/unsafe-tree/external"
+touch -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/inside.txt" "$SOURCE_LINK/unsafe-tree"
+touch -h -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/external"
+set +e
+run_import "$SOURCE_LINK"
+rc=$?
+set -e
+[[ $rc -ne 0 ]]
+[[ -L "$SOURCE_LINK/unsafe-tree/external" ]]
+[[ -f "$SOURCE_LINK/unsafe-tree/inside.txt" ]]
+[[ ! -d "$SOURCE_LINK"/.dl/job.* ]]
+
+# A downloading job with moved payload is automatically recovered.
+SOURCE_RECOVER="$TMP/source-downloading"
+mkdir -p "$SOURCE_RECOVER/.dl/job.interrupted001" "$SOURCE_RECOVER/.dl/.state"
+printf 'moved before crash\n' > "$SOURCE_RECOVER/.dl/job.interrupted001/recovered.txt"
+printf 'version=1\nstatus=downloading\ntarget=\n' > "$SOURCE_RECOVER/.dl/.state/job.interrupted001.state"
+env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
+    REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 \
+    IMPORT_SRC_DIR="$SOURCE_RECOVER" "$SCRIPT"
+grep -q '^status=completed$' "$SOURCE_RECOVER/.dl/.state/job.interrupted001.state"
+
 # The status command is local-only and reports the versioned single-file state.
 status_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$SOURCE" "$SCRIPT" --status)
 [[ "$status_output" == *"completed"* ]]
@@ -173,6 +217,9 @@ state_file2=$(find "$SOURCE2/.dl/.state" -maxdepth 1 -name 'job.*.state' -print 
 [[ -n "$state_file2" ]]
 grep -q '^status=transferring$' "$state_file2"
 grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
+# Stale extra data from a previous failed verification must be removed by rsync --delete.
+mkdir -p "$REMOTE_BASE/disk-a/.dl-import/staging/$(basename "$state_file2" .state)"
+printf 'stale staging data\n' > "$REMOTE_BASE/disk-a/.dl-import/staging/$(basename "$state_file2" .state)/stale.tmp"
 
 # Rename the mount directory. UUID-based recovery must find the same volume.
 mv "$REMOTE_BASE/disk-a" "$REMOTE_BASE/renamed-disk"
@@ -180,6 +227,25 @@ run_import "$SOURCE2"
 [[ -f "$REMOTE_BASE/renamed-disk/downloads/resume file.txt" ]]
 grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
 grep -q '^status=completed$' "$state_file2"
+
+# Duplicate filesystem UUIDs are ambiguous and must never be used for recovery.
+mkdir -p "$REMOTE_BASE/disk-a-clone"
+touch "$REMOTE_BASE/disk-a-clone/.mounted"
+printf 'UUID-A-1111\n' > "$REMOTE_BASE/disk-a-clone/.uuid"
+printf '100000000000 1000000000 99000000000\n' > "$REMOTE_BASE/disk-a-clone/.capacity"
+SOURCE_DUP="$TMP/source-duplicate-uuid"
+mkdir -p "$SOURCE_DUP/.dl/job.duplicate001" "$SOURCE_DUP/.dl/.state"
+printf 'must stay local while UUID is ambiguous\n' > "$SOURCE_DUP/.dl/job.duplicate001/duplicate.txt"
+printf 'version=1\nstatus=completed\ntarget=uuid:UUID-A-1111\n' > "$SOURCE_DUP/.dl/.state/job.duplicate001.state"
+set +e
+env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
+    REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=0 PARANOID_VERIFY=1 \
+    IMPORT_SRC_DIR="$SOURCE_DUP" "$SCRIPT"
+rc=$?
+set -e
+[[ $rc -ne 0 ]]
+[[ -f "$SOURCE_DUP/.dl/job.duplicate001/duplicate.txt" ]]
+rm -rf -- "$REMOTE_BASE/disk-a-clone"
 
 # Legacy name-based state migrates to UUID; a legacy verified job is checked
 # at the old final destination rather than being blindly copied to staging.

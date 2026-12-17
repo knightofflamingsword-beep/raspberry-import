@@ -146,7 +146,18 @@ base="${mount%/*}"
 [[ -d "$base" && ! -L "$base" && -d "$mount" && ! -L "$mount" ]] || exit 1
 mountpoint -q "$mount" || exit 1
 uuid=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
 [[ "$uuid" =~ ^[A-Za-z0-9._:-]+$ && "$uuid" != "-" && "$uuid" != "none" && "$uuid" != "N/A" ]] || exit 1
+[[ -n "$root_uuid" && "$uuid" != "$root_uuid" ]] || exit 1
+matches=0
+shopt -s nullglob
+for candidate in "$base"/*; do
+    [[ -d "$candidate" && ! -L "$candidate" ]] || continue
+    mountpoint -q "$candidate" || continue
+    candidate_uuid=$(findmnt -n -o UUID --target "$candidate" | awk 'NF {print $1; exit}') || continue
+    [[ "$candidate_uuid" == "$uuid" ]] && matches=$((matches + 1))
+done
+(( matches == 1 )) || exit 1
 printf '%s\n' "$uuid"
 REMOTE
 }
@@ -164,6 +175,10 @@ set -euo pipefail
 base="$1"
 wanted="$2"
 [[ -d "$base" && ! -L "$base" ]] || exit 1
+root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
+[[ -n "$root_uuid" && "$wanted" != "$root_uuid" ]] || exit 1
+matches=0
+found=""
 shopt -s nullglob
 for mount in "$base"/*; do
     [[ -d "$mount" && ! -L "$mount" ]] || continue
@@ -171,11 +186,12 @@ for mount in "$base"/*; do
     uuid=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}') || continue
     [[ "$uuid" =~ ^[A-Za-z0-9._:-]+$ && "$uuid" != "-" && "$uuid" != "none" && "$uuid" != "N/A" ]] || continue
     if [[ "$uuid" == "$wanted" ]]; then
-        printf '%s\n' "${mount##*/}"
-        exit 0
+        matches=$((matches + 1))
+        found="${mount##*/}"
     fi
 done
-exit 1
+(( matches == 1 )) || exit 1
+printf '%s\n' "$found"
 REMOTE
 }
 
@@ -213,6 +229,8 @@ encoded_names="$5"
 mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
 best=""
 best_fill=10001
+root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
+[[ -n "$root_uuid" ]] || exit 1
 shopt -s nullglob
 for mount in "$base"/*; do
     [[ -d "$mount" && ! -L "$mount" ]] || continue
@@ -221,6 +239,15 @@ for mount in "$base"/*; do
     [[ "$disk" =~ ^[A-Za-z0-9._-]+$ ]] || continue
     uuid=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
     [[ "$uuid" =~ ^[A-Za-z0-9._:-]+$ && "$uuid" != "-" && "$uuid" != "none" && "$uuid" != "N/A" ]] || continue
+    [[ "$uuid" != "$root_uuid" ]] || continue
+    uuid_matches=0
+    for other in "$base"/*; do
+        [[ -d "$other" && ! -L "$other" ]] || continue
+        mountpoint -q "$other" || continue
+        other_uuid=$(findmnt -n -o UUID --target "$other" | awk 'NF {print $1; exit}') || continue
+        [[ "$other_uuid" == "$uuid" ]] && uuid_matches=$((uuid_matches + 1))
+    done
+    (( uuid_matches == 1 )) || continue
 
     clash=0
     for n in "${names[@]}"; do
@@ -325,11 +352,28 @@ case "$real_stage/" in
     "$real_mount/"*) ;;
     *) echo "ОШИБКА: staging находится за пределами тома." >&2; exit 1 ;;
 esac
+stage_uuid=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
+[[ "$stage_uuid" == "$expected" ]] || { echo "ОШИБКА: staging находится на другом томе." >&2; exit 1; }
 REMOTE
 }
 
 job_names() {
     find "$1" -mindepth 1 -maxdepth 1 -printf '%f\0'
+}
+
+check_local_item() {
+    local item="$1" out rc
+    out=$(find "$item" ! -type d ! -type f -print -quit 2>/dev/null)
+    rc=$?
+    if (( rc != 0 )); then
+        echo "ОШИБКА: не удалось проверить дерево: $item"
+        return 1
+    fi
+    if [[ -n "$out" ]]; then
+        echo "ОШИБКА: неподдерживаемая ссылка или специальный файл: $out"
+        return 1
+    fi
+    return 0
 }
 
 check_local_files() {
@@ -612,14 +656,13 @@ sync_job() {
                 check_mount_uuid "$disk" "$uuid" || {
                     echo "Том отключён, сменился или не имеет необходимого резерва. Локальные данные сохранены."; return 1;
                 }
-                if [[ "$status" == ready ]]; then
-                    prepare_remote "$mount" "$stage" "$dest" "$uuid" || {
-                        echo "Не удалось подготовить staging на удалённом томе."; return 1;
-                    }
-                fi
+                # Revalidate staging on every attempt, including interrupted transfers.
+                prepare_remote "$mount" "$stage" "$dest" "$uuid" || {
+                    echo "Не удалось подготовить staging на удалённом томе."; return 1;
+                }
                 set_status "$name" transferring || { echo "Не удалось сохранить состояние transferring."; return 1; }
                 echo "Передача в staging через rsync..."
-                rsync_opts=(-a --partial --human-readable --info=progress2 -e "ssh ${SSH_OPTS[*]}")
+                rsync_opts=(-a --delete --partial --human-readable --info=progress2 -e "ssh ${SSH_OPTS[*]}")
                 (( RSYNC_PRESERVE_OWNER )) || rsync_opts+=(--no-owner --no-group)
                 (( RSYNC_CHECKSUM )) && rsync_opts+=(--checksum)
                 rsync_opts+=(--rsync-path="cd -- '$mount' && test \"\$(findmnt -n -o UUID --target .)\" = '$uuid' && flock -n '$mount/.dl-import/rsync.lock' rsync")
@@ -632,7 +675,7 @@ sync_job() {
                 }
                 echo "Проверка SHA-256 в staging..."
                 if ! verify_remote "$job" "$mount" "$stage" "$uuid"; then
-                    set_status "$name" ready || true
+                    set_status "$name" transferring || true
                     echo "Проверка staging не пройдена. Локальные данные сохранены."; return 1
                 fi
                 verified_now=1
@@ -643,8 +686,8 @@ sync_job() {
             verified)
                 if (( verified_now == 0 )); then
                     if ! verify_remote "$job" "$mount" "$stage" "$uuid"; then
-                        set_status "$name" ready || true
-                        status=ready
+                        set_status "$name" transferring || return 1
+                        status=transferring
                         continue
                     fi
                     verified_now=1
@@ -721,7 +764,26 @@ resume_pending() {
             ready|transferring|verified|publishing|completed|synced)
                 sync_job "$job" || errors=$((errors + 1))
                 ;;
-            failed|downloading|"")
+            downloading)
+                # mv is same-filesystem and atomic: a non-empty job directory
+                # means the source object was moved before the status update.
+                if [[ -d "$job" ]] && [[ -n "$(find "$job" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+                    if check_local_files "$job" && set_status "$name" ready; then
+                        echo "Восстанавливаю прерванное локальное задание: $name"
+                        sync_job "$job" || errors=$((errors + 1))
+                    else
+                        echo "Задание требует ручной проверки: $name"
+                        stale=$((stale + 1))
+                    fi
+                elif [[ -d "$job" ]] && rmdir -- "$job" 2>/dev/null; then
+                    remove_job_state "$name"
+                    echo "Удаляю пустую оболочку незавершённого задания: $name"
+                else
+                    echo "Неоднозначное незавершённое задание: $name"
+                    stale=$((stale + 1))
+                fi
+                ;;
+            failed|"")
                 echo "Незавершённое задание требует внимания: $name (${status:-без статуса})"
                 stale=$((stale + 1))
                 ;;
@@ -788,6 +850,11 @@ import_local() {
         if [[ -z "$base" ]]; then echo "Пропускаю корневой каталог: $item"; continue; fi
         if [[ -L "$item" ]]; then echo "Пропускаю ссылку: $item"; continue; fi
         if [[ ! -e "$item" ]]; then echo "Не найдено: $item" >&2; errors=$((errors + 1)); continue; fi
+        if ! check_local_item "$item"; then
+            echo "Оставляю исходный объект на месте: $item" >&2
+            errors=$((errors + 1))
+            continue
+        fi
         real=$(realpath -e -- "$item") || { echo "Не удалось определить путь: $item" >&2; errors=$((errors + 1)); continue; }
         [[ "$real" == "$SELF_REAL" ]] && { echo "Пропускаю сам скрипт: $item"; continue; }
         case "$real/" in "$dl_real/"*) echo "Пропускаю .dl: $item"; continue ;; esac
