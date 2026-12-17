@@ -517,3 +517,195 @@ stage_uuid=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
 rm -rf -- "$stage"
 REMOTE
 }
+        case "$status" in
+            ready|transferring|verified|publishing|completed|synced)
+                sync_job "$job" || errors=$((errors + 1))
+                ;;
+            failed|downloading|"")
+                echo "Незавершённое задание требует внимания: $name (${status:-без статуса})"
+                stale=$((stale + 1))
+                ;;
+            *)
+                echo "Неизвестный статус задания: $name ($status)"
+                stale=$((stale + 1))
+                ;;
+        esac
+    done
+    if (( errors || stale )); then
+        echo "Предыдущие задания: ошибок — $errors, требуют внимания — $stale."
+    fi
+    (( errors == 0 && stale == 0 ))
+}
+
+show_status() {
+    local job name status target
+    local -a jobs=()
+    shopt -s nullglob
+    jobs=("$DL_DIR"/job.*)
+    shopt -u nullglob
+    if ((${#jobs[@]} == 0)); then
+        echo "Очередь пуста."
+        return 0
+    fi
+    printf '%-24s %-14s %s\n' "JOB" "STATUS" "TARGET"
+    for job in "${jobs[@]}"; do
+        [[ -d "$job" ]] || continue
+        name="${job##*/}"
+        status=$(job_status "$name")
+        target=$(get_target "$name" 2>/dev/null || true)
+        printf '%-24s %-14s %s\n' "$name" "${status:-unknown}" "${target:--}"
+    done
+}
+
+usage() {
+    cat <<'HELP'
+Использование:
+  dl-import.sh          импортировать файлы из текущего каталога
+  dl-import.sh --status показать локальную очередь
+  dl-import.sh --help   показать справку
+
+Диски автоматически обнаруживаются как непосредственные точки монтирования
+в REMOTE_BASE (по умолчанию /mnt). Назначение задания сохраняется по UUID.
+HELP
+}
+
+import_local() {
+    local -a items=()
+    local item base real job name dl_real errors=0 count=0
+    dl_real=$(realpath -e -- "$DL_DIR") || { echo "Не удалось определить рабочий каталог: $DL_DIR" >&2; return 1; }
+    while IFS= read -r -d '' item; do
+        items+=("$item")
+    done < <(find -H "$IMPORT_SRC_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print0)
+
+    if ((${#items[@]} == 0)); then
+        echo "Нечего отправлять из: $IMPORT_SRC_DIR (скрытые файлы пропускаются)."
+        return 0
+    fi
+
+    for item in "${items[@]}"; do
+        item="${item%/}"
+        base="${item##*/}"
+        if [[ -z "$base" ]]; then echo "Пропускаю корневой каталог: $item"; continue; fi
+        if [[ -L "$item" ]]; then echo "Пропускаю ссылку: $item"; continue; fi
+        if [[ ! -e "$item" ]]; then echo "Не найдено: $item" >&2; errors=$((errors + 1)); continue; fi
+        real=$(realpath -e -- "$item") || { echo "Не удалось определить путь: $item" >&2; errors=$((errors + 1)); continue; }
+        [[ "$real" == "$SELF_REAL" ]] && { echo "Пропускаю сам скрипт: $item"; continue; }
+        case "$real/" in "$dl_real/"*) echo "Пропускаю .dl: $item"; continue ;; esac
+
+        # Empty directory trees cannot be verified with a file SHA-256 manifest.
+        if [[ -d "$item" ]] && [[ -z "$(find "$item" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; then
+            echo "Пропускаю пустой каталог: $base"
+            continue
+        fi
+        case "${base,,}" in
+            *.crdownload|*.part|*.download|*.tmp|*.aria2|*.opdownload)
+                echo "Пропускаю недокачанное: $base"; continue ;;
+        esac
+        if [[ -n "$(find "$item" -type f \( -iname '*.crdownload' -o -iname '*.part' -o -iname '*.download' -o -iname '*.tmp' -o -iname '*.aria2' -o -iname '*.opdownload' \) -print -quit 2>/dev/null)" ]]; then
+            echo "Пропускаю (внутри недокачанные файлы): $base"
+            continue
+        fi
+        if [[ -n "$(find "$item" -mmin -0.5 -print -quit 2>/dev/null)" ]]; then
+            echo "Пропускаю (изменялось только что): $base"
+            continue
+        fi
+
+        echo "Импорт: $item"
+        job=$(mktemp -d "$DL_DIR/job.XXXXXX") || { echo "Не удалось создать задание." >&2; errors=$((errors + 1)); continue; }
+        name="${job##*/}"
+        if ! write_state "$name" downloading ""; then
+            rmdir -- "$job" 2>/dev/null || true
+            errors=$((errors + 1))
+            continue
+        fi
+        if ! mv -- "$item" "$job/"; then
+            echo "Не удалось переместить: $item" >&2
+            set_status "$name" failed || true
+            errors=$((errors + 1))
+            continue
+        fi
+        if ! set_status "$name" ready; then
+            echo "Не удалось сохранить статус: $name" >&2
+            errors=$((errors + 1))
+            continue
+        fi
+        count=$((count + 1))
+        sync_job "$job" || { echo "Задание сохранено локально: $job"; errors=$((errors + 1)); }
+    done
+
+    echo "Импортировано заданий: $count, ошибок: $errors"
+    (( errors == 0 ))
+}
+
+main() {
+    if (( $# )); then
+        (( $# == 1 )) || { echo "Ожидается не более одного аргумента." >&2; usage >&2; return 2; }
+        case "$1" in
+            --help|-h) usage; return 0 ;;
+            --status)
+                mkdir -p -- "$DL_DIR" "$STATE_DIR" || return 1
+                show_status
+                return $?
+                ;;
+            *) echo "Неизвестный аргумент: $1" >&2; usage >&2; return 2 ;;
+        esac
+    fi
+
+    mkdir -p -- "$DL_DIR" "$STATE_DIR" || {
+        echo "Не удалось создать рабочие каталоги: $DL_DIR" >&2
+        return 1
+    }
+    if [[ -z "$REMOTE_DOWNLOAD_DIR" || "$REMOTE_DOWNLOAD_DIR" == "." ||
+          "$REMOTE_DOWNLOAD_DIR" == ".." || ! "$REMOTE_DOWNLOAD_DIR" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Некорректный REMOTE_DOWNLOAD_DIR: $REMOTE_DOWNLOAD_DIR" >&2
+        return 1
+    fi
+    for variable in KEEP_LOCAL RSYNC_CHECKSUM RSYNC_PRESERVE_OWNER PARANOID_VERIFY; do
+        value="${!variable}"
+        if [[ "$value" != 0 && "$value" != 1 ]]; then
+            echo "$variable должен быть 0 или 1." >&2
+            return 1
+        fi
+    done
+    [[ "$RESERVE_BYTES" =~ ^[0-9]+$ ]] || { echo "Некорректный RESERVE_BYTES." >&2; return 1; }
+    [[ "$REMOTE_BASE" =~ ^/[A-Za-z0-9._/-]+$ && "$REMOTE_BASE" != *..* ]] || {
+        echo "REMOTE_BASE должен быть абсолютным путём без пробелов и shell-символов." >&2
+        return 1
+    }
+
+    for cmd in flock ssh rsync sha256sum find sort xargs du mktemp cmp awk realpath cat base64; do
+        command -v "$cmd" >/dev/null 2>&1 || { echo "Не найдена команда: $cmd" >&2; return 1; }
+    done
+    exec 9>"$DL_DIR/.lock" || { echo "Не удалось открыть lock-файл." >&2; return 1; }
+    flock -n 9 || { echo "Уже запущена другая копия dl-import." >&2; return 1; }
+
+    ssh -n "${SSH_OPTS[@]}" "$REMOTE" true || { echo "Нет SSH-соединения с $REMOTE." >&2; return 1; }
+    ssh -n "${SSH_OPTS[@]}" "$REMOTE" \
+        'command -v bash >/dev/null && command -v mountpoint >/dev/null &&
+         command -v df >/dev/null && command -v awk >/dev/null &&
+         command -v find >/dev/null && command -v xargs >/dev/null &&
+         command -v sha256sum >/dev/null && command -v sort >/dev/null &&
+         command -v realpath >/dev/null && command -v sync >/dev/null &&
+         command -v rsync >/dev/null && command -v findmnt >/dev/null &&
+         command -v flock >/dev/null && command -v mv >/dev/null &&
+         command -v du >/dev/null && command -v base64 >/dev/null' || {
+            echo "На Raspberry Pi отсутствуют необходимые команды." >&2
+            return 1
+        }
+    ssh -n "${SSH_OPTS[@]}" "$REMOTE" \
+        'sha256sum -z </dev/null >/dev/null 2>&1 &&
+         sort -z </dev/null >/dev/null 2>&1 &&
+         df -B1 --output=size,used,avail / >/dev/null 2>&1' || {
+            echo "На Raspberry Pi нет нужных GNU-расширений." >&2
+            return 1
+        }
+
+    local exit_code=0
+    resume_pending || exit_code=1
+    import_local || exit_code=1
+    return "$exit_code"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
