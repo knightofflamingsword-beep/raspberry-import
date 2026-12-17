@@ -170,96 +170,35 @@ touch -d '2 minutes ago' -- "$SOURCE_ROOT/root-guard.txt"
 run_import "$SOURCE_ROOT"
 root_state=$(find "$SOURCE_ROOT/.dl/.state" -name 'job.*.state' -print -quit)
 [[ -n "$root_state" ]]
-! grep -q '^target=uuid:ROOT-UUID-000
-status_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$SOURCE" "$SCRIPT" --status)
-[[ "$status_output" == *"completed"* ]]
+! grep -q '^target=uuid:ROOT-UUID-000$' "$root_state"
 
-# Force an rsync interruption. The state must remain resumable and pin the UUID.
-SOURCE2="$TMP/source-two"
-mkdir -p "$SOURCE2"
-printf 'collision\n' > "$REMOTE_BASE/disk-b/downloads/resume file.txt"
-printf 'resume this payload\n' > "$SOURCE2/resume file.txt"
-touch -d '2 minutes ago' -- "$SOURCE2/resume file.txt"
+# Nested symlinks are rejected before moving the original directory into .dl.
+SOURCE_LINK="$TMP/source-link"
+mkdir -p "$SOURCE_LINK/unsafe-tree"
+printf 'keep source\n' > "$SOURCE_LINK/unsafe-tree/inside.txt"
+ln -s "$TMP" "$SOURCE_LINK/unsafe-tree/external"
+touch -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/inside.txt" "$SOURCE_LINK/unsafe-tree"
+touch -h -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/external"
 set +e
-run_import "$SOURCE2" MOCK_RSYNC_FAIL=1
+run_import "$SOURCE_LINK"
 rc=$?
 set -e
 [[ $rc -ne 0 ]]
-state_file2=$(find "$SOURCE2/.dl/.state" -maxdepth 1 -name 'job.*.state' -print -quit)
-[[ -n "$state_file2" ]]
-grep -q '^status=transferring$' "$state_file2"
-grep -q '^target=uuid:UUID-A-1111 UUID-based recovery must find the same volume.
-mv "$REMOTE_BASE/disk-a" "$REMOTE_BASE/renamed-disk"
-run_import "$SOURCE2"
-[[ -f "$REMOTE_BASE/renamed-disk/downloads/resume file.txt" ]]
-[[ ! -e "$REMOTE_BASE/renamed-disk/.dl-import/staging/$(basename "$state_file2" .state)/stale.tmp" ]]
-grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
-grep -q '^status=completed$' "$state_file2"
+[[ -L "$SOURCE_LINK/unsafe-tree/external" ]]
+[[ -f "$SOURCE_LINK/unsafe-tree/inside.txt" ]]
+[[ ! -d "$SOURCE_LINK/.dl/job."* ]]
 
-# Legacy name-based state migrates to UUID; a legacy verified job is checked
-# at the old final destination rather than being blindly copied to staging.
-SOURCE3="$TMP/source-three"
-mkdir -p "$SOURCE3/.dl/job.legacy001" "$SOURCE3/.dl/.state"
-printf 'legacy payload\n' > "$SOURCE3/.dl/job.legacy001/legacy.txt"
-mkdir -p "$REMOTE_BASE/renamed-disk/downloads"
-cp "$SOURCE3/.dl/job.legacy001/legacy.txt" "$REMOTE_BASE/renamed-disk/downloads/legacy.txt"
-printf 'verified\n' > "$SOURCE3/.dl/.state/job.legacy001.status"
-printf 'renamed-disk\n' > "$SOURCE3/.dl/.state/job.legacy001.target"
-env PATH="$MOCK_BIN:$PATH" \
-    REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" REMOTE_DOWNLOAD_DIR=downloads \
-    RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 IMPORT_SRC_DIR="$SOURCE3" \
-    "$SCRIPT"
-grep -q '^status=completed$' "$SOURCE3/.dl/.state/job.legacy001.state"
-grep -q '^target=uuid:UUID-A-1111$' "$SOURCE3/.dl/.state/job.legacy001.state"
+# A downloading job with already-moved payload is recovered as ready.
+SOURCE_RECOVER="$TMP/source-downloading"
+mkdir -p "$SOURCE_RECOVER/.dl/job.interrupted001" "$SOURCE_RECOVER/.dl/.state"
+printf 'moved before crash\n' > "$SOURCE_RECOVER/.dl/job.interrupted001/recovered.txt"
+printf 'version=1\nstatus=downloading\ntarget=\n' > "$SOURCE_RECOVER/.dl/.state/job.interrupted001.state"
+env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
+    REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 \
+    IMPORT_SRC_DIR="$SOURCE_RECOVER" "$SCRIPT"
+grep -q '^status=completed$' "$SOURCE_RECOVER/.dl/.state/job.interrupted001.state"
 
-# Interrupt a multi-object publication after its first rename. Recovery must
-# recognize the already-published object and finish the remaining one.
-SOURCE4="$TMP/source-four"
-mkdir -p "$SOURCE4/.dl/job.multi001" "$SOURCE4/.dl/.state"
-printf 'first item\n' > "$SOURCE4/.dl/job.multi001/first item.txt"
-printf 'second item\n' > "$SOURCE4/.dl/job.multi001/second item.txt"
-printf 'version=1\nstatus=ready\ntarget=\n' > "$SOURCE4/.dl/.state/job.multi001.state"
-set +e
-env PATH="$MOCK_BIN:$PATH" \
-    REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" REMOTE_DOWNLOAD_DIR=downloads \
-    RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 IMPORT_SRC_DIR="$SOURCE4" \
-    MOCK_MV_FAIL_ONCE=1 MOCK_MV_MARKER="$TMP/mv-marker" "$SCRIPT"
-rc=$?
-set -e
-[[ $rc -ne 0 ]]
-grep -q '^status=publishing$' "$SOURCE4/.dl/.state/job.multi001.state"
-publish_disk=$(grep '^target=' "$SOURCE4/.dl/.state/job.multi001.state" | cut -d= -f2- | sed 's/^uuid://')
-publish_mount=$(find "$REMOTE_BASE" -mindepth 1 -maxdepth 1 -type d ! -name not-a-mount -print | while read -r d; do [[ "$(cat "$d/.uuid" 2>/dev/null || true)" == "$publish_disk" ]] && { printf '%s' "$d"; break; }; done)
-[[ -n "$publish_mount" ]]
-[[ -e "$publish_mount/downloads/first item.txt" || -e "$publish_mount/downloads/second item.txt" ]]
-
-env PATH="$MOCK_BIN:$PATH" \
-    REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" REMOTE_DOWNLOAD_DIR=downloads \
-    RESERVE_BYTES=1000 KEEP_LOCAL=0 PARANOID_VERIFY=1 IMPORT_SRC_DIR="$SOURCE4" "$SCRIPT"
-[[ ! -e "$SOURCE4/.dl/job.multi001" ]]
-[[ ! -e "$SOURCE4/.dl/.state/job.multi001.state" ]]
-grep -q 'first item' "$publish_mount/downloads/first item.txt"
-grep -q 'second item' "$publish_mount/downloads/second item.txt"
-
-# A completed job whose UUID is offline must not cause local deletion.
-SOURCE5="$TMP/source-five"
-mkdir -p "$SOURCE5/.dl/job.offline001" "$SOURCE5/.dl/.state"
-printf 'keep me until the disk returns\n' > "$SOURCE5/.dl/job.offline001/offline.txt"
-printf 'version=1\nstatus=completed\ntarget=uuid:UUID-B-2222\n' > "$SOURCE5/.dl/.state/job.offline001.state"
-mv "$REMOTE_BASE/disk-b" "$TMP/disk-b-offline"
-set +e
-env PATH="$MOCK_BIN:$PATH" \
-    REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" REMOTE_DOWNLOAD_DIR=downloads \
-    RESERVE_BYTES=1000 KEEP_LOCAL=0 PARANOID_VERIFY=1 IMPORT_SRC_DIR="$SOURCE5" "$SCRIPT"
-rc=$?
-set -e
-[[ $rc -ne 0 ]]
-[[ -f "$SOURCE5/.dl/job.offline001/offline.txt" ]]
-mv "$TMP/disk-b-offline" "$REMOTE_BASE/disk-b"
-
-printf 'All integration tests passed.\n'
- "$root_state"
-grep -q '^target=uuid:UUID-A-1111
+# The status command is local-only and reports the versioned single-file state.
 status_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$SOURCE" "$SCRIPT" --status)
 [[ "$status_output" == *"completed"* ]]
 
@@ -278,6 +217,9 @@ state_file2=$(find "$SOURCE2/.dl/.state" -maxdepth 1 -name 'job.*.state' -print 
 [[ -n "$state_file2" ]]
 grep -q '^status=transferring$' "$state_file2"
 grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
+# Stale extra data from a previous failed verification must be removed by rsync --delete.
+mkdir -p "$REMOTE_BASE/disk-a/.dl-import/staging/$(basename "$state_file2" .state)"
+printf 'stale staging data\n' > "$REMOTE_BASE/disk-a/.dl-import/staging/$(basename "$state_file2" .state)/stale.tmp"
 
 # Rename the mount directory. UUID-based recovery must find the same volume.
 mv "$REMOTE_BASE/disk-a" "$REMOTE_BASE/renamed-disk"
