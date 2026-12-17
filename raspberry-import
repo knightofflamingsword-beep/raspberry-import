@@ -576,7 +576,7 @@ make_manifest() {
     (
         set -o pipefail
         cd "$dir" || exit 1
-        find -xdev . -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+        find . -xdev -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
     )
 }
 
@@ -659,10 +659,10 @@ for n in "${names[@]}"; do
     paths+=("./$n")
 done
 (( ${#paths[@]} > 0 ))
-special=$(find -xdev "${paths[@]}" ! -type d ! -type f -print -quit)
+special=$(find "${paths[@]}" -xdev ! -type d ! -type f -print -quit)
 [[ -z "$special" ]] || { echo "ОШИБКА: на сервере есть ссылки или специальные файлы." >&2; exit 1; }
 sync -f . 2>/dev/null || sync
-find -xdev "${paths[@]}" -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+find "${paths[@]}" -xdev -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
 REMOTE
     then
         echo "Не удалось проверить файлы на сервере."
