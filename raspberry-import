@@ -265,10 +265,9 @@ pick_disk() {
         pending_job_name="${pending_job##*/}"
         [[ "$pending_job_name" == "$exclude_job" ]] && continue
         pending_status=$(job_status "$pending_job_name")
-        case "$pending_status" in
-            downloading|ready|transferring|verified|publishing) ;;
-            *) continue ;;
-        esac
+        # Any non-completed job may still contain user data or reserve a
+        # destination name, including failed and unknown legacy states.
+        [[ "$pending_status" == completed ]] && continue
         pending_target=$(get_target "$pending_job_name" 2>/dev/null || true)
         if [[ "$pending_target" == uuid:* ]]; then
             pending_uuid="${pending_target#uuid:}"
