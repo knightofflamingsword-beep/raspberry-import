@@ -87,6 +87,7 @@ MOCK
 
 cat > "$MOCK_BIN/mv" <<'MOCK'
 #!/usr/bin/env bash
+printf 'MOCK_MV: %s marker=%s fail=%s\\n' "$*" "${MOCK_MV_MARKER:-unset}" "${MOCK_MV_FAIL_ONCE:-0}" >&2
 if [[ "${MOCK_MV_FAIL_ONCE:-0}" == 1 && "${1:-}" == -T ]]; then
     if [[ ! -e "${MOCK_MV_MARKER:?}" ]]; then
         : > "$MOCK_MV_MARKER"
