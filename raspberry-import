@@ -407,12 +407,22 @@ set -euo pipefail
 mount="$1"
 expected="$2"
 reserve="$3"
+normalize_uint() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    while (( ${#value} > 1 )) && [[ "${value:0:1}" == 0 ]]; do value="${value:1}"; done
+    (( ${#value} <= 19 )) || return 1
+    if (( ${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
+    printf '%s\n' "$value"
+}
+reserve=$(normalize_uint "$reserve") || exit 1
 mountpoint -q "$mount"
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]]
 avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
-[[ "$avail" =~ ^[0-9]+$ ]]
-(( avail >= reserve ))
+avail=$(normalize_uint "$avail") || exit 1
+(( 10#$avail >= 10#$reserve ))
 REMOTE
 }
 
@@ -426,12 +436,24 @@ mount="$1"
 expected="$2"
 required="$3"
 reserve="$4"
+normalize_uint() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    while (( ${#value} > 1 )) && [[ "${value:0:1}" == 0 ]]; do value="${value:1}"; done
+    (( ${#value} <= 19 )) || return 1
+    if (( ${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
+    printf '%s\n' "$value"
+}
+required=$(normalize_uint "$required") || exit 1
+reserve=$(normalize_uint "$reserve") || exit 1
 mountpoint -q "$mount"
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]]
 avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
-[[ "$avail" =~ ^[0-9]+$ ]]
-(( avail >= required + reserve ))
+avail=$(normalize_uint "$avail") || exit 1
+(( 10#$avail >= 10#$required &&
+   10#$reserve <= 10#$avail - 10#$required ))
 REMOTE
 }
 
@@ -481,12 +503,36 @@ REMOTE
 }
 
 job_names() {
-    find "$1" -mindepth 1 -maxdepth 1 -printf '%f\0'
+    find "$1" -xdev -mindepth 1 -maxdepth 1 -printf '%f\0'
+}
+
+check_local_tree_mounts() {
+    local root="$1" root_mount child child_mount
+    root_mount=$(findmnt -n -o ID --target "$root" 2>/dev/null) || {
+        echo "ОШИБКА: не удалось определить mount ID: $root" >&2
+        return 1
+    }
+    [[ "$root_mount" =~ ^[0-9]+$ ]] || {
+        echo "ОШИБКА: некорректный mount ID для $root" >&2
+        return 1
+    }
+    # -xdev prunes different-device mounts. Comparing mount IDs also catches
+    # bind mounts that share st_dev with the containing filesystem.
+    while IFS= read -r -d '' child; do
+        child_mount=$(findmnt -n -o ID --target "$child" 2>/dev/null) || {
+            echo "ОШИБКА: не удалось определить mount ID вложенного каталога: $child" >&2
+            return 1
+        }
+        if [[ "$child_mount" != "$root_mount" ]]; then
+            echo "ОШИБКА: вложенная точка монтирования не поддерживается: $child" >&2
+            return 1
+        fi
+    done < <(find "$root" -xdev -mindepth 1 -type d -print0)
 }
 
 check_local_item() {
     local item="$1" out rc
-    out=$(find "$item" ! -type d ! -type f -print -quit 2>/dev/null)
+    out=$(find "$item" -xdev ! -type d ! -type f -print -quit 2>/dev/null)
     rc=$?
     if (( rc != 0 )); then
         echo "ОШИБКА: не удалось проверить дерево: $item"
@@ -496,12 +542,15 @@ check_local_item() {
         echo "ОШИБКА: неподдерживаемая ссылка или специальный файл: $out"
         return 1
     fi
+    if [[ -d "$item" ]]; then
+        check_local_tree_mounts "$item" || return 1
+    fi
     return 0
 }
 
 check_local_files() {
     local job="$1" out rc
-    out=$(find "$job" ! -type d ! -type f -print -quit 2>/dev/null)
+    out=$(find "$job" -xdev ! -type d ! -type f -print -quit 2>/dev/null)
     rc=$?
     if (( rc != 0 )); then
         echo "ОШИБКА: find завершился с кодом $rc. Локальные данные сохранены."
@@ -512,6 +561,10 @@ check_local_files() {
         echo "Локальные данные сохранены."
         return 1
     fi
+    check_local_tree_mounts "$job" || {
+        echo "Локальные данные сохранены."
+        return 1
+    }
     return 0
 }
 make_manifest() {
@@ -519,7 +572,7 @@ make_manifest() {
     (
         set -o pipefail
         cd "$dir" || exit 1
-        find . -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+        find -xdev . -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
     )
 }
 
@@ -596,10 +649,10 @@ for n in "${names[@]}"; do
     paths+=("./$n")
 done
 (( ${#paths[@]} > 0 ))
-special=$(find "${paths[@]}" ! -type d ! -type f -print -quit)
+special=$(find -xdev "${paths[@]}" ! -type d ! -type f -print -quit)
 [[ -z "$special" ]] || { echo "ОШИБКА: на сервере есть ссылки или специальные файлы." >&2; exit 1; }
 sync -f . 2>/dev/null || sync
-find "${paths[@]}" -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+find -xdev "${paths[@]}" -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
 REMOTE
     then
         echo "Не удалось проверить файлы на сервере."
@@ -624,7 +677,7 @@ publish_remote() {
     encoded_names=$(encode_names "${names[@]}") || return 1
 
     # The working directory pins the mount during normal (non-lazy) unmounts.
-    ssh "${SSH_OPTS[@]}" "$REMOTE" flock -x -- "$mount/.dl-import/lock" \
+    ssh "${SSH_OPTS[@]}" "$REMOTE" flock -w 30 -x -- "$mount/.dl-import/lock" \
         bash -s -- "$mount" "$stage" "$dest" "$uuid" "$legacy_retry" "$encoded_names" <<'REMOTE'
 set -euo pipefail
 mount="$1"
@@ -672,8 +725,8 @@ for n in "${names[@]}"; do
                 fi
                 mv -T -- "$dst" "$qdst"
             else
-                echo "КОНФЛИКТ: объект уже существует в назначении: $n" >&2
-                exit 1
+                echo "КОНФЛИКТ: '$dst' уже существует при наличии '$src'. Не перезаписываю чужие данные; устраните конфликт и повторите задание." >&2
+                exit 73
             fi
         fi
         mv -T -- "$src" "$dst"
@@ -713,7 +766,7 @@ REMOTE
 
 sync_job() {
     local job="$1"
-    local name status target disk uuid mount dest stage bytes legacy_retry_value
+    local name status target disk uuid mount dest stage bytes legacy_retry_value src_real publish_rc=0
     local was_legacy=0 verified_now=0 completed_now=0
     local -a names=() rsync_opts=()
 
@@ -731,8 +784,8 @@ sync_job() {
         return 0
     fi
     check_local_files "$job" || return 1
-    bytes=$(du -sb -- "$job" | awk '{print $1}') || return 1
-    [[ "$bytes" =~ ^[0-9]+$ ]] || { echo "Не удалось измерить размер задания."; return 1; }
+    bytes=$(du -x -sb -- "$job" | awk '{print $1}') || return 1
+    bytes=$(normalize_int64 "$bytes") || { echo "Не удалось измерить размер задания."; return 1; }
     mapfile -d '' -t names < <(job_names "$job")
     ((${#names[@]} > 0)) || { echo "Пустое задание пропущено: $name"; return 1; }
 
@@ -742,7 +795,7 @@ sync_job() {
             echo "ОШИБКА: у задания со статусом $status нет назначенного тома."
             return 1
         fi
-        disk=$(pick_disk "$bytes" "${names[@]}") || {
+        disk=$(pick_disk "$name" "$bytes" "${names[@]}") || {
             echo "Ошибка при обнаружении доступных дисков."; return 1;
         }
         [[ -n "$disk" ]] || {
@@ -808,7 +861,8 @@ sync_job() {
                 (( RSYNC_PRESERVE_OWNER )) || rsync_opts+=(--no-owner --no-group)
                 (( RSYNC_CHECKSUM )) && rsync_opts+=(--checksum)
                 rsync_opts+=(--rsync-path="cd -- '$mount' && test \"\$(findmnt -n -o UUID --target .)\" = '$uuid' && flock -n '$mount/.dl-import/rsync.lock' rsync")
-                if ! rsync "${rsync_opts[@]}" "$job/" "$REMOTE:$stage/"; then
+                src_real=$(realpath -e -- "$job") || { echo "Не удалось разрешить локальный путь задания."; return 1; }
+                if ! rsync "${rsync_opts[@]}" "$src_real/" "$REMOTE:$stage/"; then
                     echo "Ошибка rsync. Частичные данные оставлены в staging для возобновления."
                     return 1
                 fi
@@ -840,8 +894,15 @@ sync_job() {
 
             publishing)
                 echo "Публикация проверенных объектов в downloads..."
-                if ! publish_remote "$mount" "$stage" "$dest" "$uuid" "$legacy_retry_value" "${names[@]}"; then
-                    echo "Публикация не завершена. Задание сохранено для безопасного восстановления."; return 1;
+                publish_rc=0
+                publish_remote "$mount" "$stage" "$dest" "$uuid" "$legacy_retry_value" "${names[@]}" || publish_rc=$?
+                if (( publish_rc != 0 )); then
+                    if (( publish_rc == 73 )); then
+                        echo "Публикация заблокирована чужой коллизией имени. Ничего не перезаписано; устраните конфликт в downloads и повторите задание."
+                    else
+                        echo "Публикация не завершена (удалённая блокировка могла быть занята более 30 секунд). Задание сохранено."
+                    fi
+                    return 1
                 fi
                 if ! verify_remote "$job" "$mount" "$dest" "$uuid"; then
                     echo "Проверка опубликованных файлов не пройдена. Локальные данные сохранены."; return 1;
@@ -910,7 +971,7 @@ resume_pending() {
             downloading)
                 # mv is same-filesystem and atomic: a non-empty job directory
                 # means the source object was moved before the status update.
-                if [[ -d "$job" ]] && [[ -n "$(find "$job" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+                if [[ -d "$job" ]] && [[ -n "$(find "$job" -xdev -mindepth 1 -print -quit 2>/dev/null)" ]]; then
                     target=$(get_target "$name" 2>/dev/null || true)
                     if [[ -n "$target" && "$target" != uuid:* ]]; then
                         if ! resolve_target "$name" "$target" >/dev/null; then
@@ -1011,7 +1072,7 @@ import_local() {
         case "$real/" in "$dl_real/"*) echo "Пропускаю .dl: $item"; continue ;; esac
 
         # Empty directory trees cannot be verified with a file SHA-256 manifest.
-        if [[ -d "$item" ]] && [[ -z "$(find "$item" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; then
+        if [[ -d "$item" ]] && [[ -z "$(find "$item" -xdev -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; then
             echo "Пропускаю пустой каталог: $base"
             continue
         fi
@@ -1019,11 +1080,11 @@ import_local() {
             *.crdownload|*.part|*.download|*.tmp|*.aria2|*.opdownload)
                 echo "Пропускаю недокачанное: $base"; continue ;;
         esac
-        if [[ -n "$(find "$item" -type f \( -iname '*.crdownload' -o -iname '*.part' -o -iname '*.download' -o -iname '*.tmp' -o -iname '*.aria2' -o -iname '*.opdownload' \) -print -quit 2>/dev/null)" ]]; then
+        if [[ -n "$(find "$item" -xdev -type f \( -iname '*.crdownload' -o -iname '*.part' -o -iname '*.download' -o -iname '*.tmp' -o -iname '*.aria2' -o -iname '*.opdownload' \) -print -quit 2>/dev/null)" ]]; then
             echo "Пропускаю (внутри недокачанные файлы): $base"
             continue
         fi
-        if [[ -n "$(find "$item" -mmin -0.5 -print -quit 2>/dev/null)" ]]; then
+        if [[ -n "$(find "$item" -xdev -mmin -0.5 -print -quit 2>/dev/null)" ]]; then
             echo "Пропускаю (изменялось только что): $base"
             continue
         fi
