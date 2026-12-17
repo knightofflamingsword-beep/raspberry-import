@@ -10,10 +10,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure importer is executable
-        run: test -x dl-import.sh
+        run: test -x raspberry-import
       - name: Check Bash syntax
         run: |
-          bash -n dl-import.sh
+          bash -n raspberry-import
           bash -n tests/test_integration.sh
       - name: Run isolated integration tests
         run: bash tests/test_integration.sh

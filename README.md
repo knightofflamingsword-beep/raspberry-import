@@ -1,6 +1,6 @@
-# dl-import
+# raspberry-import
 
-`dl-import.sh` imports files that have already been downloaded on a Linux workstation to one of the filesystems mounted directly below `/mnt` on a Raspberry Pi.
+`raspberry-import` imports files that have already been downloaded on a Linux workstation to one of the filesystems mounted directly below `/mnt` on a Raspberry Pi.
 
 The implementation is intentionally a Bash + SSH + rsync utility. It does not need a daemon, database, container runtime, or third-party Python packages.
 
@@ -48,14 +48,14 @@ target=uuid:<filesystem-uuid>
 
 Recognized states are `downloading`, `ready`, `transferring`, `verified`, `publishing`, and `completed`. Existing legacy `.status` and `.target` files are read and migrated. Legacy `verified`/`synced` jobs are checked in their old final `downloads/` location before they are treated as completed.
 
-Use `bash dl-import.sh --status` to inspect the local queue without connecting to the Pi. Use `bash dl-import.sh --help` for command help. Hidden top-level entries and the `.dl` work directory are not imported; hidden files inside a selected directory are included as part of that directory. Empty directory trees and files that look like unfinished download artifacts are skipped. Items modified in the last 30 seconds are skipped to avoid moving active downloads.
+Use `bash raspberry-import --status` to inspect the local queue without connecting to the Pi. Use `bash raspberry-import --help` for command help. Hidden top-level entries and the `.dl` work directory are not imported; hidden files inside a selected directory are included as part of that directory. Empty directory trees and files that look like unfinished download artifacts are skipped. Items modified in the last 30 seconds are skipped to avoid moving active downloads.
 
 ## Tests
 
 Run the isolated integration tests with:
 
 ```bash
-bash -n dl-import.sh
+bash -n raspberry-import
 bash -n tests/test_integration.sh
 bash tests/test_integration.sh
 ```
