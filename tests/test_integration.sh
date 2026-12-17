@@ -115,7 +115,7 @@ cat > "$MOCK_BIN/rsync" <<'MOCK'
 #!/usr/bin/env bash
 set -e
 if [[ "${MOCK_REMOTE_RECEIVER:-0}" == 1 ]]; then
-    : > "${MOCK_REMOTE_MARKER:?}"
+    [[ -z "${MOCK_REMOTE_MARKER:-}" ]] || : > "$MOCK_REMOTE_MARKER"
     exit 0
 fi
 if [[ "${MOCK_RSYNC_FAIL:-0}" == 1 ]]; then
