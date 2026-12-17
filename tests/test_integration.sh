@@ -357,6 +357,7 @@ set -e
 
 # Interrupt a multi-object publication after its first rename. Recovery must
 # recognize the already-published object and finish the remaining one.
+set -x
 SOURCE4="$TMP/source-four"
 mkdir -p "$SOURCE4/.dl/job.multi001" "$SOURCE4/.dl/.state"
 printf 'first item\n' > "$SOURCE4/.dl/job.multi001/first item.txt"
@@ -383,6 +384,7 @@ env PATH="$MOCK_BIN:$PATH" \
 [[ ! -e "$SOURCE4/.dl/.state/job.multi001.state" ]]
 grep -q 'first item' "$publish_mount/downloads/first item.txt"
 grep -q 'second item' "$publish_mount/downloads/second item.txt"
+set +x
 
 # A completed job whose UUID is offline must not cause local deletion.
 SOURCE5="$TMP/source-five"
