@@ -53,7 +53,20 @@ MOCK
 
 cat > "$MOCK_BIN/findmnt" <<'MOCK'
 #!/usr/bin/env bash
+field=""
 path="${@: -1}"
+while (($#)); do
+    if [[ "$1" == -o ]]; then field="$2"; shift 2; else shift; fi
+done
+path=$(realpath -m -- "$path" 2>/dev/null || printf '%s' "$path")
+if [[ "$field" == ID ]]; then
+    if [[ -n "${MOCK_CROSS_DEVICE_PATH:-}" && ( "$path" == "$MOCK_CROSS_DEVICE_PATH" || "$path" == "$MOCK_CROSS_DEVICE_PATH/"* ) ]]; then
+        printf '2\n'
+    else
+        printf '1\n'
+    fi
+    exit 0
+fi
 while [[ "$path" != / && ! -f "$path/.uuid" ]]; do path=$(dirname -- "$path"); done
 if [[ "$path" == / ]]; then printf 'ROOT-UUID-000\n'; exit 0; fi
 [[ -f "$path/.mounted" && -f "$path/.uuid" ]] || exit 1
@@ -74,7 +87,7 @@ MOCK
 
 cat > "$MOCK_BIN/mv" <<'MOCK'
 #!/usr/bin/env bash
-if [[ "${MOCK_MV_FAIL_ONCE:-0}" == 1 && "${1:-}" == -T ]]; then
+if [[ "${MOCK_MV_FAIL_ONCE:-0}" == 1 && "${1:-}" == -T && "$*" == *"/.dl-import/staging/"* ]]; then
     if [[ ! -e "${MOCK_MV_MARKER:?}" ]]; then
         : > "$MOCK_MV_MARKER"
     else
@@ -84,18 +97,38 @@ fi
 exec /bin/mv "$@"
 MOCK
 
+cat > "$MOCK_BIN/flock" <<'MOCK'
+#!/usr/bin/env bash
+while (($#)); do
+    case "$1" in
+        -n|-x|--) shift ;;
+        *) break ;;
+    esac
+done
+if (($# == 1)) && [[ "$1" =~ ^[0-9]+$ ]]; then exit 0; fi
+(($#)) || exit 2
+if [[ "$1" == /* ]]; then shift; fi
+exec "$@"
+MOCK
+
 cat > "$MOCK_BIN/rsync" <<'MOCK'
 #!/usr/bin/env bash
 set -e
+if [[ "${MOCK_REMOTE_RECEIVER:-0}" == 1 ]]; then
+    [[ -z "${MOCK_REMOTE_MARKER:-}" ]] || : > "$MOCK_REMOTE_MARKER"
+    exit 0
+fi
 if [[ "${MOCK_RSYNC_FAIL:-0}" == 1 ]]; then
     exit 23
 fi
+rsync_path=""
 positional=()
 while (($#)); do
     case "$1" in
         -e) shift 2 ;;
         --rsync-path=*)
-            [[ "$1" == *'findmnt -n -o UUID --target .'* ]] || exit 4
+            rsync_path="${1#*=}"
+            [[ "$rsync_path" == *'findmnt -n -o UUID --target .'* ]] || exit 4
             shift ;;
         --*) shift ;;
         -*) shift ;;
@@ -113,6 +146,9 @@ while IFS= read -r -d '' target; do
     if [[ ! -e "$src/$rel" && ! -L "$src/$rel" ]]; then rm -rf -- "$target"; fi
 done < <(find "$remote_path" -depth -mindepth 1 -print0)
 cp -a -- "$src/." "$remote_path/"
+if [[ -n "$rsync_path" ]]; then
+    MOCK_REMOTE_RECEIVER=1 bash -c "$rsync_path"
+fi
 MOCK
 
 chmod +x "$MOCK_BIN/"*
@@ -127,6 +163,7 @@ run_import() {
         RESERVE_BYTES=1000 \
         KEEP_LOCAL=1 \
         PARANOID_VERIFY=1 \
+        MOCK_REMOTE_MARKER="$TMP/remote-rsync-invoked" \
         IMPORT_SRC_DIR="$source_dir" \
         "$@" "$SCRIPT"
 }
@@ -145,6 +182,7 @@ mkdir -p "$SOURCE/empty-directory"
 find "$SOURCE" -mindepth 1 -exec touch -d '2 minutes ago' -- {} +
 
 run_import "$SOURCE"
+[[ -f "$TMP/remote-rsync-invoked" ]]
 
 copied_local=$(find "$SOURCE/.dl" -path '*/space name*quoted*.txt' -print -quit)
 [[ -n "$copied_local" ]]
@@ -186,7 +224,10 @@ set -e
 [[ $rc -ne 0 ]]
 [[ -L "$SOURCE_LINK/unsafe-tree/external" ]]
 [[ -f "$SOURCE_LINK/unsafe-tree/inside.txt" ]]
-[[ ! -d "$SOURCE_LINK"/.dl/job.* ]]
+shopt -s nullglob
+unsafe_jobs=( "$SOURCE_LINK"/.dl/job.* )
+shopt -u nullglob
+(( ${#unsafe_jobs[@]} == 0 ))
 
 # A downloading job with moved payload is automatically recovered.
 SOURCE_RECOVER="$TMP/source-downloading"
@@ -262,6 +303,57 @@ env PATH="$MOCK_BIN:$PATH" \
     "$SCRIPT"
 grep -q '^status=completed$' "$SOURCE3/.dl/.state/job.legacy001.state"
 grep -q '^target=uuid:UUID-A-1111$' "$SOURCE3/.dl/.state/job.legacy001.state"
+
+# Legacy migration and retry regressions.
+
+# Legacy synced jobs migrate even with KEEP_LOCAL=1, and verify old downloads.
+SOURCE_SYNCED="$TMP/source-synced"
+mkdir -p "$SOURCE_SYNCED/.dl/job.synced001" "$SOURCE_SYNCED/.dl/.state"
+printf 'legacy synced payload\n' > "$SOURCE_SYNCED/.dl/job.synced001/synced.txt"
+cp "$SOURCE_SYNCED/.dl/job.synced001/synced.txt" "$REMOTE_BASE/renamed-disk/downloads/synced.txt"
+printf 'synced\n' > "$SOURCE_SYNCED/.dl/.state/job.synced001.status"
+printf 'renamed-disk\n' > "$SOURCE_SYNCED/.dl/.state/job.synced001.target"
+run_import "$SOURCE_SYNCED"
+grep -q '^status=completed$' "$SOURCE_SYNCED/.dl/.state/job.synced001.state"
+grep -q '^target=uuid:UUID-A-1111$' "$SOURCE_SYNCED/.dl/.state/job.synced001.state"
+
+# A downloading legacy job migrates its name-based target before becoming ready.
+SOURCE_DOWNLOADING_LEGACY="$TMP/source-downloading-legacy"
+mkdir -p "$SOURCE_DOWNLOADING_LEGACY/.dl/job.downlegacy001" "$SOURCE_DOWNLOADING_LEGACY/.dl/.state"
+printf 'interrupted legacy payload\n' > "$SOURCE_DOWNLOADING_LEGACY/.dl/job.downlegacy001/recovered.txt"
+printf 'downloading\n' > "$SOURCE_DOWNLOADING_LEGACY/.dl/.state/job.downlegacy001.status"
+printf 'renamed-disk\n' > "$SOURCE_DOWNLOADING_LEGACY/.dl/.state/job.downlegacy001.target"
+run_import "$SOURCE_DOWNLOADING_LEGACY"
+grep -q '^status=completed$' "$SOURCE_DOWNLOADING_LEGACY/.dl/.state/job.downlegacy001.state"
+grep -q '^target=uuid:UUID-A-1111$' "$SOURCE_DOWNLOADING_LEGACY/.dl/.state/job.downlegacy001.state"
+
+# A failed legacy final verification retries through staging and quarantines the old object.
+SOURCE_LEGACY_RETRY="$TMP/source-legacy-retry"
+mkdir -p "$SOURCE_LEGACY_RETRY/.dl/job.retry001" "$SOURCE_LEGACY_RETRY/.dl/.state"
+printf 'correct replacement payload\n' > "$SOURCE_LEGACY_RETRY/.dl/job.retry001/retry.txt"
+mkdir -p "$REMOTE_BASE/renamed-disk/downloads"
+printf 'corrupt previous payload\n' > "$REMOTE_BASE/renamed-disk/downloads/retry.txt"
+printf 'verified\n' > "$SOURCE_LEGACY_RETRY/.dl/.state/job.retry001.status"
+printf 'renamed-disk\n' > "$SOURCE_LEGACY_RETRY/.dl/.state/job.retry001.target"
+run_import "$SOURCE_LEGACY_RETRY"
+cmp "$SOURCE_LEGACY_RETRY/.dl/job.retry001/retry.txt" "$REMOTE_BASE/renamed-disk/downloads/retry.txt"
+cmp <(printf 'corrupt previous payload\n') "$REMOTE_BASE/renamed-disk/.dl-import/quarantine/job.retry001/retry.txt"
+grep -q '^status=completed$' "$SOURCE_LEGACY_RETRY/.dl/.state/job.retry001.state"
+grep -q '^legacy_retry=0$' "$SOURCE_LEGACY_RETRY/.dl/.state/job.retry001.state"
+
+# Cross-mount local moves are refused before mv; the original stays untouched.
+SOURCE_CROSS="$TMP/source-cross-mount"
+mkdir -p "$SOURCE_CROSS/cross-device"
+printf 'must not move across mount IDs\n' > "$SOURCE_CROSS/cross-device/file.txt"
+touch -d '2 minutes ago' "$SOURCE_CROSS/cross-device/file.txt" "$SOURCE_CROSS/cross-device"
+set +e
+env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
+    REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 \
+    MOCK_CROSS_DEVICE_PATH="$SOURCE_CROSS/cross-device" IMPORT_SRC_DIR="$SOURCE_CROSS" "$SCRIPT"
+cross_rc=$?
+set -e
+[[ $cross_rc -ne 0 ]]
+[[ -f "$SOURCE_CROSS/cross-device/file.txt" ]]
 
 # Interrupt a multi-object publication after its first rename. Recovery must
 # recognize the already-published object and finish the remaining one.
