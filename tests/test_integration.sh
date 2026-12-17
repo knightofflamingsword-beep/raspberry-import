@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-SCRIPT="$ROOT/dl-import.sh"
+SCRIPT="$ROOT/raspberry-import"
 TMP=$(mktemp -d)
 trap 'rm -rf -- "$TMP"' EXIT
 MOCK_BIN="$TMP/bin"
