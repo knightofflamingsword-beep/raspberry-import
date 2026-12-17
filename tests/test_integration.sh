@@ -411,5 +411,110 @@ set -e
 [[ -f "$SOURCE5/.dl/job.offline001/offline.txt" ]]
 mv "$TMP/disk-b-offline" "$REMOTE_BASE/disk-b"
 
-${added}
+
+# Mountpoints nested inside a directory are detected before the tree is moved.
+SOURCE_NESTED="$TMP/source-nested-mount"
+mkdir -p "$SOURCE_NESTED/tree/nested-mount"
+printf 'outer payload\n' > "$SOURCE_NESTED/tree/outer.txt"
+printf 'nested payload\n' > "$SOURCE_NESTED/tree/nested-mount/inside.txt"
+touch -d '2 minutes ago' "$SOURCE_NESTED/tree" "$SOURCE_NESTED/tree/outer.txt" \
+    "$SOURCE_NESTED/tree/nested-mount" "$SOURCE_NESTED/tree/nested-mount/inside.txt"
+set +e
+run_import "$SOURCE_NESTED" MOCK_CROSS_DEVICE_PATH="$SOURCE_NESTED/tree/nested-mount"
+nested_rc=$?
+set -e
+[[ $nested_rc -ne 0 ]]
+[[ -f "$SOURCE_NESTED/tree/outer.txt" && -f "$SOURCE_NESTED/tree/nested-mount/inside.txt" ]]
+[[ -z "$(find "$SOURCE_NESTED/.dl" -mindepth 1 -maxdepth 1 -name 'job.*' -print -quit)" ]]
+
+# A stale atomic-state temp file is removed after obtaining the exclusive queue lock.
+SOURCE_STALE_STATE="$TMP/source-stale-state"
+mkdir -p "$SOURCE_STALE_STATE/.dl/.state"
+printf 'interrupted temp\n' > "$SOURCE_STALE_STATE/.dl/.state/.state.ORPHAN"
+run_import "$SOURCE_STALE_STATE"
+[[ ! -e "$SOURCE_STALE_STATE/.dl/.state/.state.ORPHAN" ]]
+
+# An interrupted job reserves its filename on its pinned volume, even with an empty stage.
+# A second same-name download cannot publish over it; the first job remains recoverable.
+SOURCE_DUPLICATE_NAME="$TMP/source-duplicate-name"
+mkdir -p "$SOURCE_DUPLICATE_NAME"
+mv "$REMOTE_BASE/disk-b" "$TMP/disk-b-duplicate-offline"
+printf 'first version\n' > "$SOURCE_DUPLICATE_NAME/dup.txt"
+touch -d '2 minutes ago' "$SOURCE_DUPLICATE_NAME/dup.txt"
+set +e
+run_import "$SOURCE_DUPLICATE_NAME" MOCK_RSYNC_FAIL=1
+dup_first_rc=$?
+set -e
+[[ $dup_first_rc -ne 0 ]]
+dup_state_1=$(find "$SOURCE_DUPLICATE_NAME/.dl/.state" -maxdepth 1 -name 'job.*.state' -print -quit)
+[[ -n "$dup_state_1" ]]
+grep -q '^status=transferring$' "$dup_state_1"
+grep -q '^target=uuid:UUID-A-1111$' "$dup_state_1"
+
+printf 'second version\n' > "$SOURCE_DUPLICATE_NAME/dup.txt"
+touch -d '2 minutes ago' "$SOURCE_DUPLICATE_NAME/dup.txt"
+set +e
+run_import "$SOURCE_DUPLICATE_NAME" MOCK_RSYNC_FAIL=1
+dup_second_rc=$?
+set -e
+[[ $dup_second_rc -ne 0 ]]
+[[ ! -e "$REMOTE_BASE/renamed-disk/downloads/dup.txt" ]]
+dup_state_2=$(find "$SOURCE_DUPLICATE_NAME/.dl/.state" -maxdepth 1 -name 'job.*.state' ! -name "$(basename "$dup_state_1")" -print -quit)
+[[ -n "$dup_state_2" ]]
+grep -q '^status=ready$' "$dup_state_2"
+grep -q '^target=$' "$dup_state_2"
+
+set +e
+run_import "$SOURCE_DUPLICATE_NAME"
+dup_resume_rc=$?
+set -e
+[[ $dup_resume_rc -ne 0 ]]
+[[ "$(cat "$REMOTE_BASE/renamed-disk/downloads/dup.txt")" == 'first version' ]]
+grep -q '^status=completed$' "$dup_state_1"
+grep -q '^status=ready$' "$dup_state_2"
+grep -q '^target=$' "$dup_state_2"
+[[ "$(cat "$SOURCE_DUPLICATE_NAME/.dl/$(basename "$dup_state_2" .state)/dup.txt")" == 'second version' ]]
+mv "$TMP/disk-b-duplicate-offline" "$REMOTE_BASE/disk-b"
+
+# RESERVE_BYTES is decimal, accepts INT64_MAX, and rejects values that overflow Bash arithmetic.
+SOURCE_RESERVE="$TMP/source-reserve"
+mkdir -p "$SOURCE_RESERVE"
+printf 'reserve probe\n' > "$SOURCE_RESERVE/reserve.txt"
+touch -d '2 minutes ago' "$SOURCE_RESERVE/reserve.txt"
+for invalid_reserve in 9223372036854775808 18446744073709551616; do
+    set +e
+    run_import "$SOURCE_RESERVE" RESERVE_BYTES="$invalid_reserve"
+    invalid_rc=$?
+    set -e
+    [[ $invalid_rc -ne 0 ]]
+    [[ -f "$SOURCE_RESERVE/reserve.txt" ]]
+done
+
+# INT64_MAX must not wrap to a small or negative reserve and admit a disk.
+set +e
+run_import "$SOURCE_RESERVE" RESERVE_BYTES=9223372036854775807
+max_rc=$?
+set -e
+[[ $max_rc -ne 0 ]]
+reserve_state=$(find "$SOURCE_RESERVE/.dl/.state" -maxdepth 1 -name 'job.*.state' -print -quit)
+[[ -n "$reserve_state" ]]
+grep -q '^status=ready$' "$reserve_state"
+grep -q '^target=$' "$reserve_state"
+
+# Leading zeroes are normalized as decimal (0008 means eight bytes, not octal).
+run_import "$SOURCE_RESERVE" RESERVE_BYTES=0008
+grep -q '^status=completed$' "$reserve_state"
+[[ -f "$REMOTE_BASE/renamed-disk/downloads/reserve.txt" || -f "$REMOTE_BASE/disk-b/downloads/reserve.txt" ]]
+
+# A relative IMPORT_SRC_DIR whose first component contains ':' must stay a local rsync source.
+SOURCE_COLON="$TMP/source:colon"
+mkdir -p "$SOURCE_COLON"
+printf 'colon path payload\n' > "$SOURCE_COLON/colon.txt"
+touch -d '2 minutes ago' "$SOURCE_COLON/colon.txt"
+(
+    cd "$TMP"
+    run_import "source:colon" RESERVE_BYTES=0008
+)
+[[ -f "$REMOTE_BASE/renamed-disk/downloads/colon.txt" || -f "$REMOTE_BASE/disk-b/downloads/colon.txt" ]]
+
 printf 'All integration tests passed.\n'
