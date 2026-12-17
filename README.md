@@ -6,10 +6,10 @@ The implementation is intentionally a Bash + SSH + rsync utility. It does not ne
 
 ## How it works
 
-1. The script scans immediate child directories of `REMOTE_BASE` (default: `/mnt`). Only real mountpoints with a usable filesystem UUID and a simple mountpoint name (`A–Z`, `a–z`, digits, `.`, `_`, `-`) are considered. Ordinary directories, symlinks, filesystems without a UUID, and mountpoint names containing spaces or shell-special characters are ignored.
+1. The script scans immediate child directories of `REMOTE_BASE` (default: `/mnt`). Only real mountpoints with a usable filesystem UUID and a simple mountpoint name (`A–Z`, `a–z`, digits, `.`, `_`, `-`) are considered. The root filesystem UUID is always excluded, so a bind mount of `/` cannot be selected as a data disk. UUIDs that appear on more than one candidate mountpoint are treated as ambiguous and excluded from both new assignments and recovery. Ordinary directories, symlinks, filesystems without a UUID, and mountpoint names containing spaces or shell-special characters are ignored.
 2. A new job is assigned to the eligible volume with the lowest projected fill percentage after the transfer. Free space must also cover the job size and `RESERVE_BYTES`.
 3. The assignment is persisted by filesystem UUID, not by the mount directory name. Renaming a mountpoint therefore does not detach a pending job from its volume. Old `.target` files containing mount directory names are migrated when first resumed.
-4. `rsync` transfers the job into `.dl-import/staging/<job-id>` on the selected volume. Interrupted transfers remain resumable.
+4. `rsync` transfers the job into `.dl-import/staging/<job-id>` on the selected volume. Each retry revalidates the staging path and its filesystem UUID; `rsync --delete` removes stale extra files while retaining partial files that still exist in the source. Interrupted transfers remain resumable.
 5. The script verifies a NUL-safe SHA-256 manifest. Only after verification does it publish each top-level file or directory into `downloads/` using a same-filesystem rename.
 6. It verifies the published data again. Local data is removed only after the assigned UUID is found and the published content passes verification.
 
@@ -46,7 +46,7 @@ status=transferring
 target=uuid:<filesystem-uuid>
 ```
 
-Recognized states are `downloading`, `ready`, `transferring`, `verified`, `publishing`, and `completed`. Existing legacy `.status` and `.target` files are read and migrated. Legacy `verified`/`synced` jobs are checked in their old final `downloads/` location before they are treated as completed.
+Recognized states are `downloading`, `ready`, `transferring`, `verified`, `publishing`, and `completed`. A non-empty `downloading` job is recovered automatically after an interruption between moving the source object and updating its state; an empty job shell is safely removed. Nested symlinks and special files are rejected before the source object is moved into `.dl`. Existing legacy `.status` and `.target` files are read and migrated. Legacy `verified`/`synced` jobs are checked in their old final `downloads/` location before they are treated as completed.
 
 Use `bash raspberry-import --status` to inspect the local queue without connecting to the Pi. Use `bash raspberry-import --help` for command help. Hidden top-level entries and the `.dl` work directory are not imported; hidden files inside a selected directory are included as part of that directory. Empty directory trees and files that look like unfinished download artifacts are skipped. Items modified in the last 30 seconds are skipped to avoid moving active downloads.
 
