@@ -345,7 +345,7 @@ grep -q '^legacy_retry=0$' "$SOURCE_LEGACY_RETRY/.dl/.state/job.retry001.state"
 SOURCE_CROSS="$TMP/source-cross-mount"
 mkdir -p "$SOURCE_CROSS/cross-device"
 printf 'must not move across mount IDs\n' > "$SOURCE_CROSS/cross-device/file.txt"
-touch -d '2 minutes ago' "$SOURCE_CROSS/cross-device/file.txt"
+touch -d '2 minutes ago' "$SOURCE_CROSS/cross-device/file.txt" "$SOURCE_CROSS/cross-device"
 set +e
 env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
     REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=1 PARANOID_VERIFY=1 \
