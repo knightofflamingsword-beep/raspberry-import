@@ -622,7 +622,7 @@ sync_job() {
         echo "Уже опубликовано (KEEP_LOCAL=1): $name"
         return 0
     fi
-remove synced early return    check_local_files "$job" || return 1
+    check_local_files "$job" || return 1
     bytes=$(du -sb -- "$job" | awk '{print $1}') || return 1
     [[ "$bytes" =~ ^[0-9]+$ ]] || { echo "Не удалось измерить размер задания."; return 1; }
     mapfile -d '' -t names < <(job_names "$job")
