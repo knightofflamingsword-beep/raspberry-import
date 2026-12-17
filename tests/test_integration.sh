@@ -228,6 +228,25 @@ run_import "$SOURCE2"
 grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
 grep -q '^status=completed$' "$state_file2"
 
+# Duplicate filesystem UUIDs are ambiguous and must never be used for recovery.
+mkdir -p "$REMOTE_BASE/disk-a-clone"
+touch "$REMOTE_BASE/disk-a-clone/.mounted"
+printf 'UUID-A-1111\n' > "$REMOTE_BASE/disk-a-clone/.uuid"
+printf '100000000000 1000000000 99000000000\n' > "$REMOTE_BASE/disk-a-clone/.capacity"
+SOURCE_DUP="$TMP/source-duplicate-uuid"
+mkdir -p "$SOURCE_DUP/.dl/job.duplicate001" "$SOURCE_DUP/.dl/.state"
+printf 'must stay local while UUID is ambiguous\n' > "$SOURCE_DUP/.dl/job.duplicate001/duplicate.txt"
+printf 'version=1\nstatus=completed\ntarget=uuid:UUID-A-1111\n' > "$SOURCE_DUP/.dl/.state/job.duplicate001.state"
+set +e
+env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
+    REMOTE_DOWNLOAD_DIR=downloads RESERVE_BYTES=1000 KEEP_LOCAL=0 PARANOID_VERIFY=1 \
+    IMPORT_SRC_DIR="$SOURCE_DUP" "$SCRIPT"
+rc=$?
+set -e
+[[ $rc -ne 0 ]]
+[[ -f "$SOURCE_DUP/.dl/job.duplicate001/duplicate.txt" ]]
+rm -rf -- "$REMOTE_BASE/disk-a-clone"
+
 # Legacy name-based state migrates to UUID; a legacy verified job is checked
 # at the old final destination rather than being blindly copied to staging.
 SOURCE3="$TMP/source-three"
