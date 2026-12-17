@@ -192,7 +192,7 @@ grep -q '^target=uuid:UUID-A-1111 UUID-based recovery must find the same volume.
 mv "$REMOTE_BASE/disk-a" "$REMOTE_BASE/renamed-disk"
 run_import "$SOURCE2"
 [[ -f "$REMOTE_BASE/renamed-disk/downloads/resume file.txt" ]]
-[[ ! -e "$REMOTE_BASE/renamed-disk/.dl-import/staging/$(basename "$(dirname "$state_file2")")/stale.tmp" ]]
+[[ ! -e "$REMOTE_BASE/renamed-disk/.dl-import/staging/$(basename "$state_file2" .state)/stale.tmp" ]]
 grep -q '^target=uuid:UUID-A-1111$' "$state_file2"
 grep -q '^status=completed$' "$state_file2"
 
@@ -355,7 +355,8 @@ SOURCE_LINK="$TMP/source-link"
 mkdir -p "$SOURCE_LINK/unsafe-tree"
 printf 'keep source\n' > "$SOURCE_LINK/unsafe-tree/inside.txt"
 ln -s "$TMP" "$SOURCE_LINK/unsafe-tree/external"
-touch -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/inside.txt" "$SOURCE_LINK/unsafe-tree/external" "$SOURCE_LINK/unsafe-tree"
+touch -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/inside.txt" "$SOURCE_LINK/unsafe-tree"
+touch -h -d '2 minutes ago' "$SOURCE_LINK/unsafe-tree/external"
 set +e
 run_import "$SOURCE_LINK"
 rc=$?
