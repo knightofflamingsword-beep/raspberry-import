@@ -54,10 +54,11 @@ MOCK
 cat > "$MOCK_BIN/findmnt" <<'MOCK'
 #!/usr/bin/env bash
 field=""
+path="${@: -1}"
 while (($#)); do
     if [[ "$1" == -o ]]; then field="$2"; shift 2; else shift; fi
 done
-path=$(realpath -m -- "${@: -1}" 2>/dev/null || printf '%s' "${@: -1}")
+path=$(realpath -m -- "$path" 2>/dev/null || printf '%s' "$path")
 if [[ "$field" == ID ]]; then
     if [[ -n "${MOCK_CROSS_DEVICE_PATH:-}" && ( "$path" == "$MOCK_CROSS_DEVICE_PATH" || "$path" == "$MOCK_CROSS_DEVICE_PATH/"* ) ]]; then
         printf '2\n'
@@ -100,7 +101,7 @@ cat > "$MOCK_BIN/flock" <<'MOCK'
 #!/usr/bin/env bash
 while (($#)); do
     case "$1" in
-        -n|-x) shift ;;
+        -n|-x|--) shift ;;
         *) break ;;
     esac
 done
