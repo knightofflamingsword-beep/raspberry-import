@@ -91,6 +91,9 @@ positional=()
 while (($#)); do
     case "$1" in
         -e) shift 2 ;;
+        --rsync-path=*)
+            [[ "$1" == *'findmnt -n -o UUID --target .'* ]] || exit 4
+            shift ;;
         --*) shift ;;
         -*) shift ;;
         *) positional+=("$1"); shift ;;
