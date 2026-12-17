@@ -99,14 +99,24 @@ MOCK
 
 cat > "$MOCK_BIN/flock" <<'MOCK'
 #!/usr/bin/env bash
+wait_timeout=""
 while (($#)); do
     case "$1" in
         -n|-x|--) shift ;;
+        -w)
+            wait_timeout="${2:-}"
+            [[ "$wait_timeout" =~ ^[0-9]+$ ]] || exit 2
+            shift 2 ;;
         *) break ;;
     esac
 done
 if (($# == 1)) && [[ "$1" =~ ^[0-9]+$ ]]; then exit 0; fi
 (($#)) || exit 2
+lock_path="$1"
+if [[ "$lock_path" == */.dl-import/lock && "$wait_timeout" != 30 ]]; then
+    echo "publish flock must use a 30-second timeout" >&2
+    exit 12
+fi
 if [[ "$1" == /* ]]; then shift; fi
 exec "$@"
 MOCK
@@ -138,6 +148,7 @@ done
 ((${#positional[@]} == 2)) || { printf 'unexpected rsync args: %s\n' "${positional[*]}" >&2; exit 2; }
 src="${positional[0]}"
 dst="${positional[1]}"
+[[ "$src" == /* ]] || { echo "rsync source must be absolute" >&2; exit 9; }
 remote_path="${dst#*:}"
 mkdir -p -- "$remote_path"
 # Model rsync --delete while retaining partial files whose source paths still exist.
@@ -400,4 +411,5 @@ set -e
 [[ -f "$SOURCE5/.dl/job.offline001/offline.txt" ]]
 mv "$TMP/disk-b-offline" "$REMOTE_BASE/disk-b"
 
+${added}
 printf 'All integration tests passed.\n'
