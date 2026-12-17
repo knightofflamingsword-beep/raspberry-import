@@ -1,0 +1,17 @@
+name: Shell tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: |
+          bash -n dl-import.sh
+          bash -n tests/test_integration.sh
+      - name: Run isolated integration tests
+        run: bash tests/test_integration.sh
