@@ -12,6 +12,14 @@ set -uo pipefail
 # ==================================================
 
 IMPORT_SRC_DIR="${IMPORT_SRC_DIR:-$PWD}"
+IMPORT_SRC_DIR=$(realpath -e -- "$IMPORT_SRC_DIR") || {
+    echo "Не удалось определить каталог импорта: $IMPORT_SRC_DIR" >&2
+    exit 1
+}
+[[ -d "$IMPORT_SRC_DIR" ]] || {
+    echo "Каталог импорта не существует: $IMPORT_SRC_DIR" >&2
+    exit 1
+}
 DL_DIR="$IMPORT_SRC_DIR/.dl"
 STATE_DIR="$DL_DIR/.state"
 SELF_REAL=$(realpath -e -- "${BASH_SOURCE[0]}") || exit 1
@@ -69,6 +77,8 @@ get_target() {
     fi
 }
 
+STATE_TMP=""
+
 write_state() {
     local name="$1" status="$2" target="$3" tmp
     [[ "$name" =~ ^job\.[A-Za-z0-9._-]+$ ]] || return 1
@@ -85,15 +95,18 @@ write_state() {
         [[ "$target" == uuid:* ]] && valid_volume_uuid "${target#uuid:}" || return 1
     fi
 
-    tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
+    STATE_TMP=$(mktemp "$STATE_DIR/.state.XXXXXX") || { STATE_TMP=""; return 1; }
+    tmp="$STATE_TMP"
     if ! {
         printf 'version=1\nstatus=%s\ntarget=%s\nlegacy_retry=%s\n' "$status" "$target" "$legacy_retry_value" > "$tmp" &&
         chmod 600 "$tmp" &&
         mv -f -- "$tmp" "$(state_file "$name")"
     }; then
         rm -f -- "$tmp"
+        STATE_TMP=""
         return 1
     fi
+    STATE_TMP=""
     # Legacy files are removed only after the new manifest has been committed.
     rm -f -- "$STATE_DIR/$name.status" "$STATE_DIR/$name.target"
 }
@@ -139,6 +152,16 @@ remove_job_state() {
 
 valid_disk_name() {
     [[ "$1" =~ ^[A-Za-z0-9._-]+$ && "$1" != "." && "$1" != ".." ]]
+}
+
+normalize_int64() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    while (( ${#value} > 1 )) && [[ "${value:0:1}" == 0 ]]; do value="${value:1}"; done
+    (( ${#value} <= 19 )) || return 1
+    if (( ${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
+    printf '%s\n' "$value"
 }
 
 valid_volume_uuid() {
@@ -229,19 +252,71 @@ resolve_target() {
 }
 
 pick_disk() {
-    local required="$1" encoded_names
-    shift
-    encoded_names=$(encode_names "$@") || return 1
+    local exclude_job="$1" required="$2" encoded_names encoded_pending
+    local pending_job pending_job_name pending_status pending_target pending_uuid pending_item current_name
+    shift 2
+    local -a names=("$@") pending_records=() pending_items=()
+
+    # Names in other locally queued jobs stay reserved even when rsync failed
+    # before it managed to create a remote staging entry.
+    shopt -s nullglob
+    for pending_job in "$DL_DIR"/job.*; do
+        [[ -d "$pending_job" ]] || continue
+        pending_job_name="${pending_job##*/}"
+        [[ "$pending_job_name" == "$exclude_job" ]] && continue
+        pending_status=$(job_status "$pending_job_name")
+        case "$pending_status" in
+            downloading|ready|transferring|verified|publishing) ;;
+            *) continue ;;
+        esac
+        pending_target=$(get_target "$pending_job_name" 2>/dev/null || true)
+        [[ "$pending_target" == uuid:* ]] || continue
+        pending_uuid="${pending_target#uuid:}"
+        mapfile -d '' -t pending_items < <(job_names "$pending_job")
+        for pending_item in "${pending_items[@]}"; do
+            for current_name in "${names[@]}"; do
+                if [[ "$pending_item" == "$current_name" ]]; then
+                    pending_records+=("$pending_uuid" "$pending_item")
+                    break
+                fi
+            done
+        done
+    done
+    shopt -u nullglob
+
+    encoded_names=$(encode_names "${names[@]}") || return 1
+    encoded_pending=""
+    if ((${#pending_records[@]} > 0)); then
+        encoded_pending=$(encode_names "${pending_records[@]}") || return 1
+    fi
     ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- \
-        "$REMOTE_BASE" "$REMOTE_DOWNLOAD_DIR" "$required" "$RESERVE_BYTES" "$encoded_names" <<'REMOTE'
+        "$REMOTE_BASE" "$REMOTE_DOWNLOAD_DIR" "$required" "$RESERVE_BYTES" \
+        "$encoded_names" "$encoded_pending" <<'REMOTE'
 set -uo pipefail
 base="$1"
 dldir="$2"
 required="$3"
 reserve="$4"
 encoded_names="$5"
-[[ -d "$base" && ! -L "$base" ]] || exit 1
+encoded_pending="$6"
+
+normalize_uint() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    while (( ${#value} > 1 )) && [[ "${value:0:1}" == 0 ]]; do value="${value:1}"; done
+    (( ${#value} <= 19 )) || return 1
+    if (( ${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
+    printf '%s\n' "$value"
+}
+required=$(normalize_uint "$required") || exit 1
+reserve=$(normalize_uint "$reserve") || exit 1
 mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
+pending_records=()
+if [[ -n "$encoded_pending" ]]; then
+    mapfile -d '' -t pending_records < <(printf '%s' "$encoded_pending" | base64 --decode)
+fi
+
 best=""
 best_fill=10001
 root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
@@ -263,10 +338,10 @@ for mount in "$base"/*; do
         [[ "$other_uuid" == "$uuid" ]] && uuid_matches=$((uuid_matches + 1))
     done
     (( uuid_matches == 1 )) || continue
+    [[ ! -L "$mount/.dl-import" && ! -L "$mount/.dl-import/staging" ]] || continue
 
     clash=0
     for n in "${names[@]}"; do
-        [[ -n "$n" ]] || continue
         if [[ -e "$mount/$dldir/$n" || -L "$mount/$dldir/$n" ]]; then
             clash=1
             break
@@ -274,13 +349,47 @@ for mount in "$base"/*; do
     done
     (( clash )) && continue
 
+    # Remote stage reservations also cover interrupted jobs from another host.
+    for pending_stage in "$mount/.dl-import/staging/"*; do
+        [[ -d "$pending_stage" && ! -L "$pending_stage" ]] || continue
+        for n in "${names[@]}"; do
+            if [[ -e "$pending_stage/$n" || -L "$pending_stage/$n" ]]; then
+                clash=1
+                break
+            fi
+        done
+        (( clash )) && break
+    done
+    (( clash )) && continue
+
+    # A pending local job reserves only the same name on its pinned UUID.
+    for ((i=0; i<${#pending_records[@]}; i+=2)); do
+        pending_uuid="${pending_records[i]}"
+        pending_item="${pending_records[i+1]:-}"
+        [[ "$pending_uuid" == "$uuid" ]] || continue
+        for n in "${names[@]}"; do
+            if [[ "$pending_item" == "$n" ]]; then
+                clash=1
+                break
+            fi
+        done
+        (( clash )) && break
+    done
+    (( clash )) && continue
+
     df_data=$(df -B1 --output=size,used,avail "$mount" | awk 'NR==2 {print $1, $2, $3}') || continue
     read -r size used avail <<< "$df_data"
-    [[ "$size" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ ]] || continue
-    (( size > 0 && avail >= required + reserve )) || continue
+    size=$(normalize_uint "$size") || continue
+    used=$(normalize_uint "$used") || continue
+    avail=$(normalize_uint "$avail") || continue
+    # Subtraction avoids overflowing avail when required + reserve is near INT64_MAX.
+    (( 10#$size > 0 && 10#$avail >= 10#$required &&
+       10#$reserve <= 10#$avail - 10#$required )) || continue
 
-    # Choose the lowest projected fill percentage after this job is copied.
-    fill=$(((used + required) * 10000 / size))
+    # awk avoids overflow in (used + required) * 10000.
+    fill=$(LC_ALL=C awk -v used="$used" -v required="$required" -v size="$size" \
+        'BEGIN { printf "%.0f", ((used + required) * 10000 / size) }')
+    [[ "$fill" =~ ^[0-9]+$ ]] || continue
     if (( fill < best_fill )); then
         best_fill="$fill"
         best="$disk"
@@ -289,7 +398,6 @@ done
 printf '%s\n' "$best"
 REMOTE
 }
-
 check_mount_uuid() {
     local disk="$1" expected_uuid="$2"
     valid_disk_name "$disk" || return 1
