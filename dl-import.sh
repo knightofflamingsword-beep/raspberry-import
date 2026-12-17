@@ -622,7 +622,7 @@ sync_job() {
                 rsync_opts=(-a --partial --human-readable --info=progress2 -e "ssh ${SSH_OPTS[*]}")
                 (( RSYNC_PRESERVE_OWNER )) || rsync_opts+=(--no-owner --no-group)
                 (( RSYNC_CHECKSUM )) && rsync_opts+=(--checksum)
-                rsync_opts+=(--rsync-path="cd -- '$mount' && test \\\"\\$(findmnt -n -o UUID --target .)\\\" = '$uuid' && flock -n '$mount/.dl-import/rsync.lock' rsync")
+                rsync_opts+=(--rsync-path="cd -- '$mount' && test \"\$(findmnt -n -o UUID --target .)\" = '$uuid' && flock -n '$mount/.dl-import/rsync.lock' rsync")
                 if ! rsync "${rsync_opts[@]}" "$job/" "$REMOTE:$stage/"; then
                     echo "Ошибка rsync. Частичные данные оставлены в staging для возобновления."
                     return 1
