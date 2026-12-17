@@ -238,3 +238,282 @@ for mount in "$base"/*; do
     (( size > 0 && avail >= required + reserve )) || continue
 
     # Choose the lowest projected fill percentage after this job is copied.
+        best_fill="$fill"
+        best="$disk"
+    fi
+done
+printf '%s\n' "$best"
+REMOTE
+}
+
+check_mount_uuid() {
+    local disk="$1" expected_uuid="$2"
+    valid_disk_name "$disk" || return 1
+    ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- \
+        "$REMOTE_BASE/$disk" "$expected_uuid" "$RESERVE_BYTES" <<'REMOTE'
+set -euo pipefail
+mount="$1"
+expected="$2"
+reserve="$3"
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
+[[ "$avail" =~ ^[0-9]+$ ]]
+(( avail >= reserve ))
+REMOTE
+}
+
+check_disk_capacity() {
+    local disk="$1" expected_uuid="$2" required="$3"
+    valid_disk_name "$disk" || return 1
+    ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- \
+        "$REMOTE_BASE/$disk" "$expected_uuid" "$required" "$RESERVE_BYTES" <<'REMOTE'
+set -euo pipefail
+mount="$1"
+expected="$2"
+required="$3"
+reserve="$4"
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
+[[ "$avail" =~ ^[0-9]+$ ]]
+(( avail >= required + reserve ))
+REMOTE
+}
+
+# ==================================================
+# REMOTE STAGING AND PUBLISHING
+# ==================================================
+
+prepare_remote() {
+    local mount="$1" stage="$2" dest="$3" uuid="$4"
+    ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- \
+        "$mount" "$stage" "$dest" "$uuid" <<'REMOTE'
+set -euo pipefail
+mount="$1"
+stage="$2"
+dest="$3"
+expected="$4"
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+real_mount=$(realpath -e -- "$mount")
+meta="$mount/.dl-import"
+staging="$meta/staging"
+lock="$meta/lock"
+[[ ! -L "$meta" && ! -L "$staging" && ! -L "$lock" && ! -L "$dest" ]] || exit 1
+mkdir -p -- "$staging" "$dest"
+[[ -f "$lock" || ! -e "$lock" ]] || exit 1
+: >> "$lock"
+for path in "$dest" "$staging"; do
+    real_path=$(realpath -e -- "$path")
+    case "$real_path/" in
+        "$real_mount/"*) ;;
+        *) echo "ОШИБКА: путь вышел за пределы тома." >&2; exit 1 ;;
+    esac
+    path_uuid=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
+    [[ "$path_uuid" == "$expected" ]] || { echo "ОШИБКА: путь находится на другом томе." >&2; exit 1; }
+done
+[[ ! -L "$stage" ]] || exit 1
+mkdir -p -- "$stage"
+real_stage=$(realpath -e -- "$stage")
+case "$real_stage/" in
+    "$real_mount/"*) ;;
+    *) echo "ОШИБКА: staging находится за пределами тома." >&2; exit 1 ;;
+esac
+REMOTE
+}
+
+job_names() {
+    find "$1" -mindepth 1 -maxdepth 1 -printf '%f\0'
+}
+
+check_local_files() {
+    local job="$1" out rc
+    out=$(find "$job" ! -type d ! -type f -print -quit 2>/dev/null)
+    rc=$?
+    if (( rc != 0 )); then
+        echo "ОШИБКА: find завершился с кодом $rc. Локальные данные сохранены."
+        return 1
+    fi
+    if [[ -n "$out" ]]; then
+        echo "ОШИБКА: обнаружены ссылки или специальные файлы: $out"
+        echo "Локальные данные сохранены."
+        return 1
+    fi
+    return 0
+}
+
+make_manifest() {
+    local dir="$1"
+    (
+        set -o pipefail
+        cd "$dir" || exit 1
+        find . -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+    )
+}
+
+cleanup_manifests() {
+    [[ -n "${MANIFEST_LOCAL:-}" ]] && rm -f -- "$MANIFEST_LOCAL"
+    [[ -n "${MANIFEST_REMOTE:-}" ]] && rm -f -- "$MANIFEST_REMOTE"
+    MANIFEST_LOCAL=""
+    MANIFEST_REMOTE=""
+}
+
+MANIFEST_LOCAL=""
+MANIFEST_REMOTE=""
+cleanup() { cleanup_manifests; }
+trap cleanup EXIT
+trap 'echo "Прервано." >&2; exit 130' INT TERM
+
+verify_remote() {
+    local job="$1" mount="$2" dir="$3" expected_uuid="$4"
+    local encoded_names
+    local -a names=()
+    mapfile -d '' -t names < <(job_names "$job")
+    if (( ${#names[@]} == 0 )); then
+        echo "ОШИБКА: в задании нет файлов. Локальные данные сохранены."
+        return 1
+    fi
+
+    MANIFEST_LOCAL=$(mktemp) || return 1
+    MANIFEST_REMOTE=$(mktemp) || {
+        rm -f -- "$MANIFEST_LOCAL"
+        MANIFEST_LOCAL=""
+        return 1
+    }
+    if ! make_manifest "$job" > "$MANIFEST_LOCAL"; then
+        echo "Не удалось создать локальный SHA-256 манифест."
+        cleanup_manifests
+        return 1
+    fi
+    if [[ ! -s "$MANIFEST_LOCAL" ]]; then
+        echo "ОШИБКА: в задании нет файлов. Локальные данные сохранены."
+        cleanup_manifests
+        return 1
+    fi
+
+    encoded_names=$(encode_names "${names[@]}") || { cleanup_manifests; return 1; }
+    if ! ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- \
+        "$mount" "$dir" "$expected_uuid" "$encoded_names" <<'REMOTE' > "$MANIFEST_REMOTE"
+set -euo pipefail
+mount="$1"
+dir="$2"
+expected="$3"
+encoded_names="$4"
+mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+real_mount=$(realpath -e -- "$mount")
+real_dir=$(realpath -e -- "$dir")
+case "$real_dir/" in
+    "$real_mount/"*) ;;
+    *) echo "ОШИБКА: каталог проверки находится вне тома." >&2; exit 1 ;;
+esac
+dir_uuid=$(findmnt -n -o UUID --target "$dir" | awk 'NF {print $1; exit}')
+[[ "$dir_uuid" == "$expected" ]]
+[[ -d "$dir" && ! -L "$dir" ]]
+cd "$dir"
+paths=()
+for n in "${names[@]}"; do
+    [[ -n "$n" ]] || continue
+    if [[ ! -e "./$n" && ! -L "./$n" ]]; then
+        echo "ОШИБКА: на сервере нет объекта: $n" >&2
+        exit 1
+    fi
+    paths+=("./$n")
+done
+(( ${#paths[@]} > 0 ))
+special=$(find "${paths[@]}" ! -type d ! -type f -print -quit)
+[[ -z "$special" ]] || { echo "ОШИБКА: на сервере есть ссылки или специальные файлы." >&2; exit 1; }
+sync -f . 2>/dev/null || sync
+find "${paths[@]}" -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
+REMOTE
+    then
+        echo "Не удалось проверить файлы на сервере."
+        cleanup_manifests
+        return 1
+    fi
+
+    if cmp -s "$MANIFEST_LOCAL" "$MANIFEST_REMOTE"; then
+        echo "SHA-256: все файлы совпадают."
+        cleanup_manifests
+        return 0
+    fi
+    echo "ОШИБКА: SHA-256 не совпадает! Локальные данные сохранены."
+    cleanup_manifests
+    return 1
+}
+
+publish_remote() {
+    local mount="$1" stage="$2" dest="$3" uuid="$4" encoded_names
+    shift 4
+    local -a names=("$@")
+    encoded_names=$(encode_names "${names[@]}") || return 1
+
+    # The working directory pins the mount during normal (non-lazy) unmounts.
+    ssh "${SSH_OPTS[@]}" "$REMOTE" flock -x -- "$mount/.dl-import/lock" \
+        bash -s -- "$mount" "$stage" "$dest" "$uuid" "$encoded_names" <<'REMOTE'
+set -euo pipefail
+mount="$1"
+stage="$2"
+dest="$3"
+expected="$4"
+encoded_names="$5"
+mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
+cd "$mount"
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+real_mount=$(realpath -e -- "$mount")
+for path in "$stage" "$dest"; do
+    real_path=$(realpath -e -- "$path")
+    case "$real_path/" in
+        "$real_mount/"*) ;;
+        *) echo "ОШИБКА: staging или назначение вне тома." >&2; exit 1 ;;
+    esac
+    path_uuid=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
+    [[ "$path_uuid" == "$expected" ]] || { echo "ОШИБКА: staging или назначение на другом томе." >&2; exit 1; }
+done
+[[ ! -L "$stage" && ! -L "$dest" ]]
+for n in "${names[@]}"; do
+    src="$stage/$n"
+    dst="$dest/$n"
+    if [[ -e "$src" || -L "$src" ]]; then
+        if [[ -e "$dst" || -L "$dst" ]]; then
+            echo "КОНФЛИКТ: объект уже существует в назначении: $n" >&2
+            exit 1
+        fi
+        mv -T -- "$src" "$dst"
+    elif [[ -e "$dst" || -L "$dst" ]]; then
+        : # Already moved before an earlier run was interrupted.
+    else
+        echo "ОШИБКА: объект отсутствует и в staging, и в назначении: $n" >&2
+        exit 1
+    fi
+done
+sync -f "$dest" 2>/dev/null || sync
+REMOTE
+}
+
+cleanup_remote_stage() {
+    local mount="$1" stage="$2" uuid="$3"
+    ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- "$mount" "$stage" "$uuid" <<'REMOTE'
+set -euo pipefail
+mount="$1"
+stage="$2"
+expected="$3"
+mountpoint -q "$mount"
+actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
+[[ "$actual" == "$expected" ]]
+real_mount=$(realpath -e -- "$mount")
+real_stage=$(realpath -e -- "$stage")
+case "$real_stage/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+stage_uuid=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
+[[ "$stage_uuid" == "$expected" ]]
+rm -rf -- "$stage"
+REMOTE
+}
