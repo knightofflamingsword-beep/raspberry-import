@@ -73,16 +73,21 @@ write_state() {
     local name="$1" status="$2" target="$3" tmp
     [[ "$name" =~ ^job\.[A-Za-z0-9._-]+$ ]] || return 1
     case "$status" in
-        downloading|ready|transferring|verified|publishing|completed|failed) ;;
+        downloading|ready|transferring|verified|publishing|completed|failed|synced) ;;
         *) return 1 ;;
     esac
+    local legacy_retry_value="${4:-}"
+    if [[ -z "$legacy_retry_value" ]]; then
+        legacy_retry_value=$(read_state_field "$name" legacy_retry 2>/dev/null || printf '0')
+    fi
+    [[ "$legacy_retry_value" == 0 || "$legacy_retry_value" == 1 ]] || return 1;
     if [[ -n "$target" ]]; then
         [[ "$target" == uuid:* ]] && valid_volume_uuid "${target#uuid:}" || return 1
     fi
 
     tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
     if ! {
-        printf 'version=1\nstatus=%s\ntarget=%s\n' "$status" "$target" > "$tmp" &&
+        printf 'version=1\nstatus=%s\ntarget=%s\nlegacy_retry=%s\n' "$status" "$target" "$legacy_retry_value" > "$tmp" &&
         chmod 600 "$tmp" &&
         mv -f -- "$tmp" "$(state_file "$name")"
     }; then
@@ -94,16 +99,26 @@ write_state() {
 }
 
 set_status() {
-    local name="$1" status="$2" target=""
+    local name="$1" status="$2" target="" legacy_retry_value
     target=$(get_target "$name" 2>/dev/null || true)
-    write_state "$name" "$status" "$target"
+    legacy_retry_value=$(read_state_field "$name" legacy_retry 2>/dev/null || printf '0')
+    write_state "$name" "$status" "$target" "$legacy_retry_value"
 }
 
 set_target() {
-    local name="$1" target="$2" status
+    local name="$1" target="$2" status legacy_retry_value
     status=$(job_status "$name")
     [[ -n "$status" ]] || status=ready
-    write_state "$name" "$status" "$target"
+    legacy_retry_value=$(read_state_field "$name" legacy_retry 2>/dev/null || printf '0')
+    write_state "$name" "$status" "$target" "$legacy_retry_value"
+}
+
+set_legacy_retry() {
+    local name="$1" value="$2" status target
+    [[ "$value" == 0 || "$value" == 1 ]] || return 1
+    status=$(job_status "$name") || return 1
+    target=$(get_target "$name" 2>/dev/null || true)
+    write_state "$name" "$status" "$target" "$value"
 }
 
 has_legacy_state() {
@@ -411,7 +426,8 @@ MANIFEST_LOCAL=""
 MANIFEST_REMOTE=""
 cleanup() { cleanup_manifests; }
 trap cleanup EXIT
-trap 'echo "Прервано." >&2; exit 130' INT TERM
+trap 'echo "Прервано." >&2; exit 130' INT
+trap 'echo "Прервано." >&2; exit 143' TERM
 
 verify_remote() {
     local job="$1" mount="$2" dir="$3" expected_uuid="$4"
@@ -494,20 +510,21 @@ REMOTE
 }
 
 publish_remote() {
-    local mount="$1" stage="$2" dest="$3" uuid="$4" encoded_names
-    shift 4
+    local mount="$1" stage="$2" dest="$3" uuid="$4" legacy_retry="$5" encoded_names
+    shift 5
     local -a names=("$@")
     encoded_names=$(encode_names "${names[@]}") || return 1
 
     # The working directory pins the mount during normal (non-lazy) unmounts.
     ssh "${SSH_OPTS[@]}" "$REMOTE" flock -x -- "$mount/.dl-import/lock" \
-        bash -s -- "$mount" "$stage" "$dest" "$uuid" "$encoded_names" <<'REMOTE'
+        bash -s -- "$mount" "$stage" "$dest" "$uuid" "$legacy_retry" "$encoded_names" <<'REMOTE'
 set -euo pipefail
 mount="$1"
 stage="$2"
 dest="$3"
 expected="$4"
-encoded_names="$5"
+legacy_retry="$5"
+encoded_names="$6"
 mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
 cd "$mount"
 mountpoint -q "$mount"
@@ -524,13 +541,32 @@ for path in "$stage" "$dest"; do
     [[ "$path_uuid" == "$expected" ]] || { echo "ОШИБКА: staging или назначение на другом томе." >&2; exit 1; }
 done
 [[ ! -L "$stage" && ! -L "$dest" ]]
+quarantine="$mount/.dl-import/quarantine/${stage##*/}"
+if [[ "$legacy_retry" == 1 ]]; then
+    [[ ! -L "$mount/.dl-import/quarantine" ]] || exit 1
+    mkdir -p -- "$quarantine"
+    [[ ! -L "$quarantine" ]] || exit 1
+    real_quarantine=$(realpath -e -- "$quarantine")
+    case "$real_quarantine/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+    quarantine_uuid=$(findmnt -n -o UUID --target "$quarantine" | awk 'NF {print $1; exit}')
+    [[ "$quarantine_uuid" == "$expected" ]] || exit 1
+fi
 for n in "${names[@]}"; do
     src="$stage/$n"
     dst="$dest/$n"
     if [[ -e "$src" || -L "$src" ]]; then
         if [[ -e "$dst" || -L "$dst" ]]; then
-            echo "КОНФЛИКТ: объект уже существует в назначении: $n" >&2
-            exit 1
+            if [[ "$legacy_retry" == 1 ]]; then
+                qdst="$quarantine/$n"
+                if [[ -e "$qdst" || -L "$qdst" ]]; then
+                    echo "КОНФЛИКТ: объект уже есть и в назначении, и в карантине: $n" >&2
+                    exit 1
+                fi
+                mv -T -- "$dst" "$qdst"
+            else
+                echo "КОНФЛИКТ: объект уже существует в назначении: $n" >&2
+                exit 1
+            fi
         fi
         mv -T -- "$src" "$dst"
     elif [[ -e "$dst" || -L "$dst" ]]; then
@@ -569,7 +605,7 @@ REMOTE
 
 sync_job() {
     local job="$1"
-    local name status target disk uuid mount dest stage bytes
+    local name status target disk uuid mount dest stage bytes legacy_retry_value
     local was_legacy=0 verified_now=0 completed_now=0
     local -a names=() rsync_opts=()
 
@@ -586,12 +622,7 @@ sync_job() {
         echo "Уже опубликовано (KEEP_LOCAL=1): $name"
         return 0
     fi
-    if [[ "$status" == synced && "$KEEP_LOCAL" == 1 ]]; then
-        echo "Синхронизировано ранее (KEEP_LOCAL=1): $name"
-        return 0
-    fi
-
-    check_local_files "$job" || return 1
+remove synced early return    check_local_files "$job" || return 1
     bytes=$(du -sb -- "$job" | awk '{print $1}') || return 1
     [[ "$bytes" =~ ^[0-9]+$ ]] || { echo "Не удалось измерить размер задания."; return 1; }
     mapfile -d '' -t names < <(job_names "$job")
@@ -628,6 +659,7 @@ sync_job() {
     mount="$REMOTE_BASE/$disk"
     dest="$mount/$REMOTE_DOWNLOAD_DIR"
     stage="$mount/.dl-import/staging/$name"
+    legacy_retry_value=$(read_state_field "$name" legacy_retry 2>/dev/null || printf '0')
 
     echo
     echo "========================================"
@@ -646,6 +678,8 @@ sync_job() {
         else
             echo "Старое задание не прошло проверку в downloads; повторяю через staging."
             set_status "$name" ready || return 1
+            set_legacy_retry "$name" 1 || return 1
+            legacy_retry_value=1
             status=ready
         fi
     fi
@@ -698,7 +732,7 @@ sync_job() {
 
             publishing)
                 echo "Публикация проверенных объектов в downloads..."
-                if ! publish_remote "$mount" "$stage" "$dest" "$uuid" "${names[@]}"; then
+                if ! publish_remote "$mount" "$stage" "$dest" "$uuid" "$legacy_retry_value" "${names[@]}"; then
                     echo "Публикация не завершена. Задание сохранено для безопасного восстановления."; return 1;
                 fi
                 if ! verify_remote "$job" "$mount" "$dest" "$uuid"; then
@@ -707,7 +741,8 @@ sync_job() {
                 cleanup_remote_stage "$mount" "$stage" "$uuid" || {
                     echo "ВНИМАНИЕ: не удалось очистить staging; данные уже опубликованы."
                 }
-                set_status "$name" completed || { echo "Не удалось сохранить статус completed."; return 1; }
+                write_state "$name" completed "$target" 0 || { echo "Не удалось сохранить статус completed."; return 1; }
+                legacy_retry_value=0
                 status=completed
                 completed_now=1
                 ;;
@@ -768,6 +803,14 @@ resume_pending() {
                 # mv is same-filesystem and atomic: a non-empty job directory
                 # means the source object was moved before the status update.
                 if [[ -d "$job" ]] && [[ -n "$(find "$job" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+                    target=$(get_target "$name" 2>/dev/null || true)
+                    if [[ -n "$target" && "$target" != uuid:* ]]; then
+                        if ! resolve_target "$name" "$target" >/dev/null; then
+                            echo "Не удалось мигрировать назначение незавершённого задания: $name"
+                            stale=$((stale + 1))
+                            continue
+                        fi
+                    fi
                     if check_local_files "$job" && set_status "$name" ready; then
                         echo "Восстанавливаю прерванное локальное задание: $name"
                         sync_job "$job" || errors=$((errors + 1))
@@ -885,6 +928,16 @@ import_local() {
             errors=$((errors + 1))
             continue
         fi
+        local item_mount job_mount
+        item_mount=$(findmnt -n -o ID --target "$item" 2>/dev/null) || item_mount=""
+        job_mount=$(findmnt -n -o ID --target "$job" 2>/dev/null) || job_mount=""
+        if [[ ! "$item_mount" =~ ^[0-9]+$ || ! "$job_mount" =~ ^[0-9]+$ || "$item_mount" != "$job_mount" ]]; then
+            echo "Отказываюсь перемещать объект между разными mount: $item" >&2
+            remove_job_state "$name"
+            rmdir -- "$job" 2>/dev/null || true
+            errors=$((errors + 1))
+            continue
+        fi
         if ! mv -- "$item" "$job/"; then
             echo "Не удалось переместить: $item" >&2
             set_status "$name" failed || true
@@ -940,7 +993,7 @@ main() {
         return 1
     }
 
-    for cmd in flock ssh rsync sha256sum find sort xargs du mktemp cmp awk realpath cat base64; do
+    for cmd in flock ssh rsync sha256sum find sort xargs du mktemp cmp awk realpath cat base64 findmnt; do
         command -v "$cmd" >/dev/null 2>&1 || { echo "Не найдена команда: $cmd" >&2; return 1; }
     done
     exec 9>"$DL_DIR/.lock" || { echo "Не удалось открыть lock-файл." >&2; return 1; }
@@ -955,14 +1008,21 @@ main() {
          command -v realpath >/dev/null && command -v sync >/dev/null &&
          command -v rsync >/dev/null && command -v findmnt >/dev/null &&
          command -v flock >/dev/null && command -v mv >/dev/null &&
-         command -v du >/dev/null && command -v base64 >/dev/null' || {
+         command -v du >/dev/null && command -v base64 >/dev/null &&
+         command -v findmnt >/dev/null' || {
             echo "На Raspberry Pi отсутствуют необходимые команды." >&2
             return 1
         }
     ssh -n "${SSH_OPTS[@]}" "$REMOTE" \
         'sha256sum -z </dev/null >/dev/null 2>&1 &&
          sort -z </dev/null >/dev/null 2>&1 &&
-         df -B1 --output=size,used,avail / >/dev/null 2>&1' || {
+         df -B1 --output=size,used,avail / >/dev/null 2>&1 &&
+         base64 --decode </dev/null >/dev/null 2>&1 &&
+         xargs -0 -r true </dev/null &&
+         find . -maxdepth 0 -printf "" &&
+         du -sb . >/dev/null &&
+         tmp=$(mktemp -d) && : > "$tmp/from" && mv -T -- "$tmp/from" "$tmp/to" &&
+         rm -rf -- "$tmp"' || {
             echo "На Raspberry Pi нет нужных GNU-расширений." >&2
             return 1
         }
