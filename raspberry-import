@@ -270,8 +270,12 @@ pick_disk() {
             *) continue ;;
         esac
         pending_target=$(get_target "$pending_job_name" 2>/dev/null || true)
-        [[ "$pending_target" == uuid:* ]] || continue
-        pending_uuid="${pending_target#uuid:}"
+        if [[ "$pending_target" == uuid:* ]]; then
+            pending_uuid="${pending_target#uuid:}"
+        else
+            # A queued job without a target reserves this filename on every disk.
+            pending_uuid="*"
+        fi
         mapfile -d '' -t pending_items < <(job_names "$pending_job")
         for pending_item in "${pending_items[@]}"; do
             for current_name in "${names[@]}"; do
@@ -366,7 +370,7 @@ for mount in "$base"/*; do
     for ((i=0; i<${#pending_records[@]}; i+=2)); do
         pending_uuid="${pending_records[i]}"
         pending_item="${pending_records[i+1]:-}"
-        [[ "$pending_uuid" == "$uuid" ]] || continue
+        [[ "$pending_uuid" == "$uuid" || "$pending_uuid" == "*" ]] || continue
         for n in "${names[@]}"; do
             if [[ "$pending_item" == "$n" ]]; then
                 clash=1
@@ -585,7 +589,13 @@ cleanup_manifests() {
 
 MANIFEST_LOCAL=""
 MANIFEST_REMOTE=""
-cleanup() { cleanup_manifests; }
+cleanup() {
+    cleanup_manifests
+    if [[ -n "${STATE_TMP:-}" ]]; then
+        rm -f -- "$STATE_TMP"
+        STATE_TMP=""
+    fi
+}
 trap cleanup EXIT
 trap 'echo "Прервано." >&2; exit 130' INT
 trap 'echo "Прервано." >&2; exit 143' TERM
@@ -953,6 +963,18 @@ sync_job() {
 # QUEUE, STATUS, IMPORT
 # ==================================================
 
+cleanup_stale_state_temps() {
+    local temporary
+    local -a temporaries=()
+    shopt -s nullglob
+    temporaries=("$STATE_DIR"/.state.*)
+    shopt -u nullglob
+    for temporary in "${temporaries[@]}"; do
+        [[ -f "$temporary" && ! -L "$temporary" ]] || continue
+        rm -f -- "$temporary" || return 1
+    done
+}
+
 resume_pending() {
     local job name status errors=0 stale=0
     local -a jobs=()
@@ -1156,7 +1178,10 @@ main() {
             return 1
         fi
     done
-    [[ "$RESERVE_BYTES" =~ ^[0-9]+$ ]] || { echo "Некорректный RESERVE_BYTES." >&2; return 1; }
+    RESERVE_BYTES=$(normalize_int64 "$RESERVE_BYTES") || {
+        echo "Некорректный RESERVE_BYTES: требуется десятичное целое от 0 до 9223372036854775807." >&2
+        return 1
+    }
     [[ "$REMOTE_BASE" =~ ^/[A-Za-z0-9._/-]+$ && "$REMOTE_BASE" != *..* ]] || {
         echo "REMOTE_BASE должен быть абсолютным путём без пробелов и shell-символов." >&2
         return 1
@@ -1166,7 +1191,11 @@ main() {
         command -v "$cmd" >/dev/null 2>&1 || { echo "Не найдена команда: $cmd" >&2; return 1; }
     done
     exec 9>"$DL_DIR/.lock" || { echo "Не удалось открыть lock-файл." >&2; return 1; }
-    flock -n 9 || { echo "Уже запущена другая копия dl-import." >&2; return 1; }
+    flock -n 9 || { echo "Уже запущена другая копия raspberry-import." >&2; return 1; }
+    cleanup_stale_state_temps || {
+        echo "Не удалось очистить временные файлы состояния." >&2
+        return 1
+    }
 
     ssh -n "${SSH_OPTS[@]}" "$REMOTE" true || { echo "Нет SSH-соединения с $REMOTE." >&2; return 1; }
     ssh -n "${SSH_OPTS[@]}" "$REMOTE" \
