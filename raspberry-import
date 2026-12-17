@@ -352,6 +352,8 @@ case "$real_stage/" in
     "$real_mount/"*) ;;
     *) echo "ОШИБКА: staging находится за пределами тома." >&2; exit 1 ;;
 esac
+stage_uuid=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
+[[ "$stage_uuid" == "$expected" ]] || { echo "ОШИБКА: staging находится на другом томе." >&2; exit 1; }
 REMOTE
 }
 
