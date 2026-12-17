@@ -250,6 +250,15 @@ env PATH="$MOCK_BIN:$PATH" REMOTE=user@raspberry REMOTE_BASE="$REMOTE_BASE" \
     IMPORT_SRC_DIR="$SOURCE_RECOVER" "$SCRIPT"
 grep -q '^status=completed$' "$SOURCE_RECOVER/.dl/.state/job.interrupted001.state"
 
+# Informational commands do not require the import source directory to exist.
+MISSING_SOURCE="$TMP/not-created-yet"
+help_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$MISSING_SOURCE" "$SCRIPT" --help)
+[[ "$help_output" == *"Использование:"* ]]
+[[ ! -e "$MISSING_SOURCE" ]]
+status_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$MISSING_SOURCE" "$SCRIPT" --status)
+[[ "$status_output" == *"Очередь пуста."* ]]
+[[ -d "$MISSING_SOURCE/.dl/.state" ]]
+
 # The status command is local-only and reports the versioned single-file state.
 status_output=$(env PATH="$MOCK_BIN:$PATH" IMPORT_SRC_DIR="$SOURCE" "$SCRIPT" --status)
 [[ "$status_output" == *"completed"* ]]
@@ -454,10 +463,11 @@ grep -q '^target=uuid:UUID-A-1111$' "$dup_state_1"
 printf 'second version\n' > "$SOURCE_DUPLICATE_NAME/dup.txt"
 touch -d '2 minutes ago' "$SOURCE_DUPLICATE_NAME/dup.txt"
 set +e
-run_import "$SOURCE_DUPLICATE_NAME" MOCK_RSYNC_FAIL=1
+dup_second_output=$(run_import "$SOURCE_DUPLICATE_NAME" MOCK_RSYNC_FAIL=1 2>&1)
 dup_second_rc=$?
 set -e
 [[ $dup_second_rc -ne 0 ]]
+[[ "$dup_second_output" == *"имя одного из объектов зарезервировано"* ]]
 [[ ! -e "$REMOTE_BASE/renamed-disk/downloads/dup.txt" ]]
 dup_state_2=$(find "$SOURCE_DUPLICATE_NAME/.dl/.state" -maxdepth 1 -name 'job.*.state' ! -name "$(basename "$dup_state_1")" -print -quit)
 [[ -n "$dup_state_2" ]]

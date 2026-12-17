@@ -12,14 +12,6 @@ set -uo pipefail
 # ==================================================
 
 IMPORT_SRC_DIR="${IMPORT_SRC_DIR:-$PWD}"
-IMPORT_SRC_DIR=$(realpath -e -- "$IMPORT_SRC_DIR") || {
-    echo "Не удалось определить каталог импорта: $IMPORT_SRC_DIR" >&2
-    exit 1
-}
-[[ -d "$IMPORT_SRC_DIR" ]] || {
-    echo "Каталог импорта не существует: $IMPORT_SRC_DIR" >&2
-    exit 1
-}
 DL_DIR="$IMPORT_SRC_DIR/.dl"
 STATE_DIR="$DL_DIR/.state"
 SELF_REAL=$(realpath -e -- "${BASH_SOURCE[0]}") || exit 1
@@ -322,6 +314,7 @@ fi
 
 best=""
 best_fill=10001
+pending_name_clash=0
 root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
 [[ -n "$root_uuid" ]] || exit 1
 shopt -s nullglob
@@ -365,7 +358,18 @@ for mount in "$base"/*; do
     done
     (( clash )) && continue
 
+    df_data=$(df -B1 --output=size,used,avail "$mount" | awk 'NR==2 {print $1, $2, $3}') || continue
+    read -r size used avail <<< "$df_data"
+    size=$(normalize_uint "$size") || continue
+    used=$(normalize_uint "$used") || continue
+    avail=$(normalize_uint "$avail") || continue
+    # Subtraction avoids overflowing avail when required + reserve is near INT64_MAX.
+    (( 10#$size > 0 && 10#$avail >= 10#$required &&
+       10#$reserve <= 10#$avail - 10#$required )) || continue
+
     # A pending local job reserves only the same name on its pinned UUID.
+    # Record this only after confirming that the disk has enough free space,
+    # so the caller can distinguish a name reservation from a capacity issue.
     for ((i=0; i<${#pending_records[@]}; i+=2)); do
         pending_uuid="${pending_records[i]}"
         pending_item="${pending_records[i+1]:-}"
@@ -378,16 +382,10 @@ for mount in "$base"/*; do
         done
         (( clash )) && break
     done
-    (( clash )) && continue
-
-    df_data=$(df -B1 --output=size,used,avail "$mount" | awk 'NR==2 {print $1, $2, $3}') || continue
-    read -r size used avail <<< "$df_data"
-    size=$(normalize_uint "$size") || continue
-    used=$(normalize_uint "$used") || continue
-    avail=$(normalize_uint "$avail") || continue
-    # Subtraction avoids overflowing avail when required + reserve is near INT64_MAX.
-    (( 10#$size > 0 && 10#$avail >= 10#$required &&
-       10#$reserve <= 10#$avail - 10#$required )) || continue
+    if (( clash )); then
+        pending_name_clash=1
+        continue
+    fi
 
     # awk avoids overflow in (used + required) * 10000.
     fill=$(LC_ALL=C awk -v used="$used" -v required="$required" -v size="$size" \
@@ -398,7 +396,11 @@ for mount in "$base"/*; do
         best="$disk"
     fi
 done
-printf '%s\n' "$best"
+if [[ -z "$best" && "$pending_name_clash" == 1 ]]; then
+    printf '__NAME_RESERVED__\n'
+else
+    printf '%s\n' "$best"
+fi
 REMOTE
 }
 check_mount_uuid() {
@@ -807,6 +809,10 @@ sync_job() {
         disk=$(pick_disk "$name" "$bytes" "${names[@]}") || {
             echo "Ошибка при обнаружении доступных дисков."; return 1;
         }
+        if [[ "$disk" == "__NAME_RESERVED__" ]]; then
+            echo "Нет подходящего диска: имя одного из объектов зарезервировано другим ожидающим заданием."
+            return 1
+        fi
         [[ -n "$disk" ]] || {
             echo "Нет подходящего диска с нужным запасом свободного места."; return 1;
         }
@@ -1160,6 +1166,19 @@ main() {
             *) echo "Неизвестный аргумент: $1" >&2; usage >&2; return 2 ;;
         esac
     fi
+
+    # Resolve the source directory only for an actual import. Informational
+    # commands such as --help and --status must work without it existing.
+    IMPORT_SRC_DIR=$(realpath -e -- "$IMPORT_SRC_DIR") || {
+        echo "Не удалось определить каталог импорта: $IMPORT_SRC_DIR" >&2
+        return 1
+    }
+    [[ -d "$IMPORT_SRC_DIR" ]] || {
+        echo "Каталог импорта не существует: $IMPORT_SRC_DIR" >&2
+        return 1
+    }
+    DL_DIR="$IMPORT_SRC_DIR/.dl"
+    STATE_DIR="$DL_DIR/.state"
 
     mkdir -p -- "$DL_DIR" "$STATE_DIR" || {
         echo "Не удалось создать рабочие каталоги: $DL_DIR" >&2
