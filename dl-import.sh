@@ -237,7 +237,9 @@ for mount in "$base"/*; do
     [[ "$size" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ ]] || continue
     (( size > 0 && avail >= required + reserve )) || continue
 
-    # Choose the lowest projected fill percentage after this job is copied.
+    # Project the post-transfer fill percentage (basis points).
+    fill=$(((used + required) * 10000 / size))
+    if (( fill < best_fill )); then
         best_fill="$fill"
         best="$disk"
     fi
