@@ -16,7 +16,7 @@ for disk in disk-a disk-b disk-no-uuid; do
 done
 printf '%s\n' 'UUID-A-1111' > "$REMOTE_BASE/disk-a/.uuid"
 printf '%s\n' 'UUID-B-2222' > "$REMOTE_BASE/disk-b/.uuid"
-printf '%s\n' '-' > "$REMOTE_BASE/disk-no-uuid/.uuid'
+printf '%s\n' '-' > "$REMOTE_BASE/disk-no-uuid/.uuid"
 printf '%s\n' '100000000000 60000000000 40000000000' > "$REMOTE_BASE/disk-a/.capacity"
 printf '%s\n' '200000000000 40000000000 160000000000' > "$REMOTE_BASE/disk-b/.capacity"
 printf '%s\n' '999999999999 1 999999999998' > "$REMOTE_BASE/disk-no-uuid/.capacity"
